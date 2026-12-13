@@ -18,15 +18,19 @@ set -e
 PKG=quarkmount
 VERSION="${VERSION:-1.0.0}"
 RELEASE="${RELEASE:-1}"
+# ARCH = opkg 架构名（写进 control 的 Architecture 字段，必须精确匹配设备，
+#        例如 aarch64 / arm / mips / mipsel / x86_64，不带 cortex 子类型后缀）
+# ARCH_LABEL = 文件名标识（可带子类型，便于区分具体设备），默认与 ARCH 相同
 ARCH="${ARCH:-$(sed -n "s/^DISTRIB_ARCH='\(.*\)'/\1/p" /etc/openwrt_release 2>/dev/null)}"
 [ -n "$ARCH" ] || ARCH=x86_64
+ARCH_LABEL="${ARCH_LABEL:-$ARCH}"
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 cd "$HERE"
 
 WORK="$HERE/.ipk-build"
 DIST="$HERE/dist"
-IPK="$DIST/${PKG}_${VERSION}-${RELEASE}_${ARCH}.ipk"
+IPK="$DIST/${PKG}_${VERSION}-${RELEASE}_${ARCH_LABEL}.ipk"
 
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 

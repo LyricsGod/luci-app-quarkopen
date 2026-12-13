@@ -291,16 +291,27 @@ tests/
 GitHub Actions 在 push / tag / 手动触发时为以下 OpenWrt 常见架构交叉编译，
 并把 `.ipk` 作为构建产物上传（打 tag 时同时发布到 Releases）：
 
-| 架构 | ARCH 标识 | OpenWrt target |
-|---|---|---|
-| x86_64 | `x86_64` | x86/64 |
-| ARMv8 (Cortex-A53/A72 等) | `aarch64_cortex-a53` | armsr/armv8 |
-| ARMv7 (硬浮点) | `arm_cortex-a7` | armsr/armv7 |
-| MIPS 74Kc (大端, ath79) | `mips_24kc` | ath79/generic |
-| MIPS 24Kc (小端, mt7621) | `mipsel_24kc` | ramips/mt7621 |
+| 架构 | 文件名标识 | .ipk 内 Architecture（opkg 架构名） | OpenWrt target |
+|---|---|---|---|
+| x86_64 | `x86_64` | `x86_64` | x86/64 |
+| ARMv8 (Cortex-A53/A72 等) | `aarch64_cortex-a53` | `aarch64` | armsr/armv8 |
+| ARMv7 (硬浮点) | `arm_cortex-a7` | `arm` | armsr/armv7 |
+| MIPS (大端, ath79) | `mips_24kc` | `mips` | ath79/generic |
+| MIPS (小端, mt7621) | `mipsel_24kc` | `mipsel` | ramips/mt7621 |
 
 交叉编译工具链来自 OpenWrt 官方 24.10 SDK（自带 musl 工具链），
 产出的二进制与 OpenWrt ABI 完全一致；SDK 按架构缓存在 `.toolchains`。
+
+**`.ipk` 可直接用 opkg 安装**：`Architecture` 字段写的是 opkg 识别的架构名
+（如 `aarch64`、`arm`、`mips`、`mipsel`），与设备 `opkg print-architecture`
+输出精确匹配，不会出现 "incompatible architecture"。安装示例：
+
+```sh
+opkg install quarkmount_1.1.0-1_aarch64_cortex-a53.ipk
+```
+
+同一架构名可能覆盖多个子型号（如所有 aarch64 设备共用一个包），
+文件名里的子类型只是便于区分构建目标，不影响安装兼容性。
 
 ## 测试
 

@@ -16,22 +16,25 @@ ARCH="$1"
 
 OW_VER="${OW_VER:-24.10.3}"
 
-# ARCH -> (target 路径, SDK 文件名前缀)
+# ARCH -> (target 路径, SDK 文件名前缀, opkg 架构名)
+# OPKGARCH 必须写进 .ipk 的 Architecture 字段，且精确匹配设备上
+# `opkg print-architecture` 输出的名字（不带 cortex/24kc 子类型后缀），
+# 否则 opkg 会以 "incompatible architecture" 拒绝安装。
 case "$ARCH" in
     x86_64)
-        TARGET="x86/64"; SDKPFX="x86-64_gcc-13.3.0_musl"
+        TARGET="x86/64"; SDKPFX="x86-64_gcc-13.3.0_musl"; OPKGARCH="x86_64"
         ;;
     aarch64_cortex-a53)
-        TARGET="armsr/armv8"; SDKPFX="armsr-armv8_gcc-13.3.0_musl"
+        TARGET="armsr/armv8"; SDKPFX="armsr-armv8_gcc-13.3.0_musl"; OPKGARCH="aarch64"
         ;;
     arm_cortex-a7)
-        TARGET="armsr/armv7"; SDKPFX="armsr-armv7_gcc-13.3.0_musl_eabi"
+        TARGET="armsr/armv7"; SDKPFX="armsr-armv7_gcc-13.3.0_musl_eabi"; OPKGARCH="arm"
         ;;
     mipsel_24kc)
-        TARGET="ramips/mt7621"; SDKPFX="ramips-mt7621_gcc-13.3.0_musl"
+        TARGET="ramips/mt7621"; SDKPFX="ramips-mt7621_gcc-13.3.0_musl"; OPKGARCH="mipsel"
         ;;
     mips_24kc)
-        TARGET="ath79/generic"; SDKPFX="ath79-generic_gcc-13.3.0_musl"
+        TARGET="ath79/generic"; SDKPFX="ath79-generic_gcc-13.3.0_musl"; OPKGARCH="mips"
         ;;
     *)
         echo "未知架构: $ARCH"; exit 1
@@ -77,7 +80,8 @@ make CC="$CC" STRIP="${STRIP:-$TC_BIN/strip}"
 
 echo "=== 产物检查 ==="
 ls -lh quarkmount
-ARCH="$ARCH" ./build-ipk.sh
+# ARCH=opkg 架构名（control 字段），ARCH_LABEL=文件名标识（带子类型）
+ARCH="$OPKGARCH" ARCH_LABEL="$ARCH" ./build-ipk.sh
 
 echo ""
 echo "完成: $(ls -1 "$ROOT"/dist/quarkmount_*.ipk | tail -1)"
