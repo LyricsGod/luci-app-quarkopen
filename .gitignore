@@ -1,0 +1,21 @@
+# 编译产物（只忽略根目录的二进制，不忽略同名配置/视图目录）
+*.o
+/quarkmount
+dist/
+.ipk-build/
+.toolchains/
+
+# 测试凭据
+tests/test-config
+
+# 备份与临时文件
+backup/
+*.bak
+*.tar.gz
+.ipk-build
+__pycache__/
+*.pyc
+
+# 编辑器
+*.swp
+.DS_Store

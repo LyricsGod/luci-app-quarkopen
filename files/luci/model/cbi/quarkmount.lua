@@ -1,0 +1,214 @@
+--[[
+LuCI - 夸克网盘挂载（quarkmount）
+配置页：凭据、挂载点、性能参数
+]]--
+
+local m, s, o
+
+m = Map("quarkmount", translate("夸克网盘挂载"),
+	translate("通过夸克网盘开放 API 直接挂载到本地（自研 FUSE 实现，不依赖 rclone / OpenList）。" ..
+		"填好凭据后到「运行状态」页点「挂载」即可。"))
+
+-- ============================================================ 开关
+s = m:section(NamedSection, "quarkmount", "quarkmount", translate("基本设置"))
+s.addremove = false
+s.anonymous = false
+
+o = s:option(Flag, "enabled", translate("开机自动挂载"))
+o.default = "0"
+o.rmempty = false
+o.description = translate("打开后路由器重启会自动挂载。改完保存并应用才会生效。")
+
+-- ============================================================ 凭据
+s = m:section(NamedSection, "quarkmount", "quarkmount", translate("夸克开放平台凭据"))
+s.addremove = false
+s.anonymous = false
+
+o = s:option(Value, "refresh_token", translate("Refresh Token"))
+o.password = true
+o.rmempty = false
+o.description = translate("必填。夸克开放平台应用授权后拿到，长期有效；程序会自动刷新并写回本地状态文件。")
+
+o = s:option(Value, "access_token", translate("Access Token"))
+o.password = true
+o.rmempty = true
+o.description = translate("可留空，程序首次运行会自动用 Refresh Token 换一个。")
+
+o = s:option(Value, "app_id", translate("App ID"))
+o.rmempty = false
+o.description = translate("必填。开放平台应用的 AppID，同时用于签名请求头 x-pan-client-id。")
+
+o = s:option(Value, "sign_key", translate("Sign Key"))
+o.password = true
+o.rmempty = false
+o.description = translate("必填。开放平台应用的密钥，参与 x-pan-token 的 SHA256 签名。")
+
+o = s:option(Value, "api_url", translate("API 地址"))
+o.default = "https://open-api-drive.quark.cn"
+o.rmempty = false
+o.description = translate("一般不用改。")
+
+o = s:option(Flag, "use_online_api", translate("使用在线换 Token 服务"))
+o.default = "1"
+o.rmempty = false
+o.description = translate("夸克官方未开放 refresh 接口，这里借一个中转服务把 refresh_token 换成 access_token。")
+
+o = s:option(Value, "online_api_url", translate("换 Token 地址"))
+o.default = "https://api.oplist.org/quarkyun/renewapi"
+o:depends("use_online_api", "1")
+o.description = translate("中转服务地址。自己搭的话填自己的。")
+
+-- ============================================================ 挂载
+s = m:section(NamedSection, "quarkmount", "quarkmount", translate("挂载设置"))
+s.addremove = false
+s.anonymous = false
+
+o = s:option(Value, "mountpoint", translate("挂载点"))
+o.default = "/mnt/quark"
+o.rmempty = false
+o.description = translate("本地目录，必须存在或由程序自动创建。别填已经挂载了东西的目录。")
+
+o = s:option(Value, "root_folder_id", translate("根目录 FID"))
+o.default = "0"
+o.rmempty = false
+o.description = translate("0 表示网盘根目录。想只挂某个子目录就填它的 fid。")
+
+o = s:option(Flag, "allow_other", translate("允许其他用户访问"))
+o.default = "1"
+o.rmempty = false
+o.description = translate("要让 Jellyfin / Docker 容器读到挂载点，必须打开。")
+
+o = s:option(Flag, "read_only", translate("只读挂载"))
+o.default = "0"
+o.rmempty = false
+o.description = translate("打开后整个挂载点不可写，避免误删网盘文件。")
+
+-- ============================================================ 缓存
+-- 原来分成「性能与缓存」「磁盘缓存」两块，参数语义重复、容易混淆。
+-- 合并成一块，按功能分组：目录缓存 / 文件块缓存 / 容量控制。
+s = m:section(NamedSection, "quarkmount", "quarkmount", translate("缓存"))
+
+s.addremove = false
+s.anonymous = false
+
+-- ---------------------------------------------------------------- 目录缓存
+o = s:option(Flag, "dir_cache_persist", translate("启用目录缓存"),
+	translate("把目录列表缓存到下面的「缓存目录」。重启路由器后依然有效，" ..
+		"是减少网盘请求最有效的一项。"))
+o.default = "1"
+o.rmempty = false
+
+o = s:option(Value, "dir_cache_ttl_hours", translate("有效期（小时）"),
+	translate("超过这个时间自动全量刷新目录缓存，避免看到过期文件列表。" ..
+		"填 0 表示永不过期（只能手动刷新）。"))
+o.default = "72"
+o.datatype = "uinteger"
+o:depends("dir_cache_persist", "1")
+
+o = s:option(Value, "dir_cache_poll_min", translate("自动轮询（分钟）"),
+	translate("每隔这么久自动刷新一次根目录。填 0 关闭轮询——" ..
+		"网盘文件变动不频繁时建议关闭，需要时在状态页手动刷新即可。"))
+o.default = "0"
+o.datatype = "uinteger"
+o:depends("dir_cache_persist", "1")
+
+o = s:option(Value, "cache_ttl", translate("内存缓存（秒）"),
+	translate("进程内的短期缓存，只用于加速同一目录的重复查找（LOOKUP）。" ..
+		"和上面的磁盘目录缓存是两回事，一般保持默认即可。填 0 关闭。"))
+o.default = "15"
+o.datatype = "uinteger"
+
+-- ---------------------------------------------------------------- 文件块缓存
+o = s:option(Flag, "file_cache_enable", translate("启用文件块缓存"),
+	translate("把读过的视频数据块存到本地。重播、拖动进度条时不再走网盘。" ..
+		"关闭后每次播放都直接读网盘。"))
+o.default = "1"
+o.rmempty = false
+
+o = s:option(Value, "file_cache_block_kb", translate("块大小（KB）"),
+	translate("每次从网盘取多少数据，同时决定缓存粒度。4K 视频建议 8192（8MB）：" ..
+		"太小请求次数多、容易卡；太大首次起播等待久。改这个值会让旧缓存失效，" ..
+		"需到状态页手动重建文件缓存。"))
+o.default = "8192"
+o.datatype = "uinteger"
+o:depends("file_cache_enable", "1")
+
+o = s:option(Value, "prefetch_blocks", translate("顺序预读（块数）"),
+	translate("借鉴 rclone 的 vfs-read-ahead：检测到连续播放时，后台提前把后续" ..
+		"几块取回缓存，起播和拖动后更连贯。拖动进度条（随机读）会自动跳过，" ..
+		"不浪费流量。填 0 关闭。"))
+o.default = "2"
+o.datatype = "uinteger"
+o:depends("file_cache_enable", "1")
+
+-- ---------------------------------------------------------------- 容量控制
+o = s:option(Value, "cache_dir", translate("缓存目录"),
+	translate("必须放在大容量硬盘上，不要用 /tmp（内存盘）或系统分区。" ..
+		"目录不存在会自动创建。留空则完全关闭缓存，直连网盘。"))
+o.default = "/mnt/nvme0n1p5/quark-cache"
+
+o = s:option(Value, "cache_max_mb", translate("容量上限（MB）"),
+	translate("缓存总占用达到这个值后，按最久未使用顺序自动删除旧块。" ..
+		"填 0 表示不限制（不建议，可能占满硬盘）。"))
+o.default = "20480"
+o.datatype = "uinteger"
+
+o = s:option(Value, "cache_min_free_mb", translate("磁盘保留空间（MB）"),
+	translate("磁盘剩余空间低于此值时停止写入缓存，防止把盘塞满。" ..
+		"这是第二道保险，与上面的容量上限同时生效。"))
+o.default = "2048"
+o.datatype = "uinteger"
+
+-- ---------------------------------------------------------------- 其他
+o = s:option(Value, "attr_timeout", translate("属性缓存（秒）"),
+	translate("内核缓存文件属性的时间，调大后 ls 更快。这是 FUSE 层参数，" ..
+		"与上面的缓存目录无关，一般不用改。"))
+o.default = "60"
+o.datatype = "uinteger"
+
+o = s:option(Value, "read_ahead_kb", translate("FUSE 预读窗口（KB）"),
+	translate("告诉内核单次预读多大。实际读块大小由上面的「块大小」决定，" ..
+		"这里一般不用改。"))
+o.default = "1024"
+o.datatype = "uinteger"
+
+-- ============================================================ 按层刷新
+s = m:section(NamedSection, "quarkmount", "quarkmount", translate("按层刷新"),
+	translate("不想每次全盘重建时，可以只刷新指定目录往下若干层。" ..
+		"把常用的目录保存下来，状态页可以一键刷新。"))
+s.addremove = false
+s.anonymous = false
+
+o = s:option(Value, "refresh_layers", translate("默认刷新层数"))
+o.default = "2"
+o.datatype = "uinteger"
+o.description = translate("「按层级刷新」默认往下刷几层。2 表示根目录 + 第一层子目录。" ..
+	"填 0 表示不限层数（等同全盘重建）。")
+
+o = s:option(DynamicList, "refresh_path", translate("保存的刷新路径"))
+o.description = translate("每行一条，格式：<路径> [层数]。层数可省略（用上面的默认值）。" ..
+	"例如：/动漫 2  或  /电影 3  或  /剧集")
+o.placeholder = "/动漫 2"
+o.rmempty = true
+
+-- ============================================================ 日志
+s = m:section(NamedSection, "quarkmount", "quarkmount", translate("日志"))
+s.addremove = false
+s.anonymous = false
+
+o = s:option(ListValue, "log_level", translate("日志级别"))
+o:value("error", translate("仅错误"))
+o:value("warn", translate("警告及以上"))
+o:value("info", translate("常规（推荐）"))
+o:value("debug", translate("调试（很啰嗦）"))
+o.default = "info"
+
+o = s:option(Value, "log_file", translate("日志文件"))
+o.default = "/var/log/quarkmount.log"
+o.description = translate("注意 /var 是内存盘，重启会清空。要长期保存请改到 /mnt 下的路径。")
+
+o = s:option(Flag, "debug", translate("调试模式"))
+o.default = "0"
+o.description = translate("打开后等同日志级别 debug，并输出每个 FUSE 请求。")
+
+return m

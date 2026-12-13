@@ -1,0 +1,249 @@
+#!/bin/sh
+# build-ipk.sh - 把 quarkmount 打包成 OpenWrt opkg 安装包（.ipk）
+#
+# .ipk 本质是一个 ar 归档，里面三个成员：
+#   debian-binary     固定内容 "2.0\n"
+#   control.tar.gz    control 元信息 + 安装/卸载脚本
+#   data.tar.gz       实际文件树（相对 /）
+#
+# 用法：
+#   ./build-ipk.sh                 按本机架构打包
+#   ARCH=aarch64_cortex-a53 ./build-ipk.sh   指定目标架构
+#   VERSION=1.1.0 ./build-ipk.sh    指定版本
+#
+# 产出：dist/quarkmount_<version>_<arch>.ipk
+
+set -e
+
+PKG=quarkmount
+VERSION="${VERSION:-1.0.0}"
+RELEASE="${RELEASE:-1}"
+ARCH="${ARCH:-$(sed -n "s/^DISTRIB_ARCH='\(.*\)'/\1/p" /etc/openwrt_release 2>/dev/null)}"
+[ -n "$ARCH" ] || ARCH=x86_64
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+cd "$HERE"
+
+WORK="$HERE/.ipk-build"
+DIST="$HERE/dist"
+IPK="$DIST/${PKG}_${VERSION}-${RELEASE}_${ARCH}.ipk"
+
+say() { printf '\033[1m%s\033[0m\n' "$*"; }
+
+# ---------------------------------------------------------------- 前置检查
+[ -f "$HERE/quarkmount" ] || { echo "错误：找不到 ./quarkmount，先执行 make"; exit 1; }
+for t in ar tar gzip; do
+	command -v $t >/dev/null 2>&1 || { echo "错误：缺少打包工具 $t"; exit 1; }
+done
+
+say "== 打包 $PKG $VERSION-$RELEASE ($ARCH) =="
+
+rm -rf "$WORK"
+mkdir -p "$WORK/control" "$WORK/data" "$DIST"
+
+# ---------------------------------------------------------------- 文件树
+say "1/4 布置文件树"
+
+D="$WORK/data"
+mkdir -p "$D/usr/bin"
+mkdir -p "$D/etc/init.d"
+mkdir -p "$D/etc/config"
+mkdir -p "$D/etc/quarkmount"
+mkdir -p "$D/usr/lib/lua/luci/controller"
+mkdir -p "$D/usr/lib/lua/luci/model/cbi"
+mkdir -p "$D/usr/lib/lua/luci/view/$PKG"
+mkdir -p "$D/usr/share/rpcd/acl.d"
+
+# 二进制
+cp -f quarkmount "$D/usr/bin/$PKG"
+chmod 0755 "$D/usr/bin/$PKG"
+
+# 服务脚本
+cp -f files/etc/init.d/$PKG "$D/etc/init.d/$PKG"
+chmod 0755 "$D/etc/init.d/$PKG"
+
+# 默认配置（作为 conffile，升级时保留用户修改）
+cp -f files/etc/config/$PKG "$D/etc/config/$PKG"
+chmod 0600 "$D/etc/config/$PKG"
+
+# 状态目录（存刷新后的 token）
+chmod 0700 "$D/etc/quarkmount"
+
+# LuCI
+cp -f files/luci/controller/$PKG.lua "$D/usr/lib/lua/luci/controller/$PKG.lua"
+cp -f files/luci/model/cbi/$PKG.lua   "$D/usr/lib/lua/luci/model/cbi/$PKG.lua"
+cp -f files/luci/view/$PKG/status.htm "$D/usr/lib/lua/luci/view/$PKG/status.htm"
+cp -f files/luci/acl.d/luci-app-$PKG.json "$D/usr/share/rpcd/acl.d/luci-app-$PKG.json"
+
+chmod 0644 \
+	"$D/usr/lib/lua/luci/controller/$PKG.lua" \
+	"$D/usr/lib/lua/luci/model/cbi/$PKG.lua" \
+	"$D/usr/lib/lua/luci/view/$PKG/status.htm" \
+	"$D/usr/share/rpcd/acl.d/luci-app-$PKG.json"
+
+# 记录文件清单，供卸载脚本使用
+( cd "$D" && find . -type f | sed 's|^\.||' | sort ) > "$WORK/filelist"
+
+# ---------------------------------------------------------------- control
+say "2/4 生成 control 元信息"
+
+INSTALLED_SIZE=$(du -sk "$D" | awk '{print $1}')
+
+cat > "$WORK/control/control" <<EOF
+Package: $PKG
+Version: $VERSION-$RELEASE
+Depends: libc, libcurl4, kmod-fuse
+Provides: luci-app-$PKG
+Source: https://github.com/LyricsGod/quarkmount
+SourceName: $PKG
+License: MIT
+Section: utils
+Priority: optional
+Maintainer: quarkmount
+Architecture: $ARCH
+Installed-Size: $INSTALLED_SIZE
+Description: 夸克网盘直挂本地（自研 FUSE，不依赖 rclone/OpenList）
+ 通过夸克网盘开放 API 把网盘挂载成本地目录，用自研的 FUSE 实现，
+ 不依赖 rclone 或 OpenList。
+ .
+ 特性：
+  - 目录浏览、文件读取，支持 Range 随机读（视频拖动进度条）
+  - 新建目录、上传（大文件自动分片）、改名、移动、删除
+  - 磁盘缓存：目录缓存落盘、视频块缓存、LRU 淘汰、容量上限
+  - LuCI 管理界面：配置、运行状态、日志查看
+  - procd 托管，崩溃自动拉起
+EOF
+
+# conffiles：升级时保留用户的配置和 token
+cat > "$WORK/control/conffiles" <<EOF
+/etc/config/$PKG
+EOF
+
+# ---------------------------------------------------------------- 脚本
+say "3/4 生成安装/卸载脚本"
+
+cat > "$WORK/control/preinst" <<'EOF'
+#!/bin/sh
+# 升级前先停服务并卸载旧挂载，避免文件被占用
+[ -x /etc/init.d/quarkmount ] && /etc/init.d/quarkmount stop >/dev/null 2>&1
+MP=$(uci -q get quarkmount.quarkmount.mountpoint 2>/dev/null)
+[ -n "$MP" ] && umount "$MP" 2>/dev/null
+exit 0
+EOF
+
+cat > "$WORK/control/postinst" <<'EOF'
+#!/bin/sh
+# 安装后：建缓存目录、清 LuCI 缓存、启用服务
+[ -f /etc/config/quarkmount ] || exit 0
+
+# 缓存目录按配置创建（默认在大容量盘上）
+CACHE_DIR=$(uci -q get quarkmount.quarkmount.cache_dir 2>/dev/null)
+if [ -n "$CACHE_DIR" ]; then
+	mkdir -p "$CACHE_DIR" 2>/dev/null
+	chmod 0755 "$CACHE_DIR" 2>/dev/null
+fi
+
+# token 状态目录
+mkdir -p /etc/quarkmount 2>/dev/null
+chmod 0700 /etc/quarkmount 2>/dev/null
+
+# LuCI 菜单缓存必须清掉，否则新页面不出现
+rm -f /tmp/luci-indexcache* 2>/dev/null
+rm -rf /tmp/luci-modulecache 2>/dev/null
+
+# 重新加载 rpcd 让 ACL 生效
+/etc/init.d/rpcd reload >/dev/null 2>&1
+
+# 已配置凭据的话直接启用开机自启
+RT=$(uci -q get quarkmount.quarkmount.refresh_token 2>/dev/null)
+if [ -n "$RT" ]; then
+	/etc/init.d/quarkmount enable >/dev/null 2>&1
+fi
+
+echo ""
+echo "quarkmount 已安装。"
+echo "  1) 打开 LuCI：网络存储 → 夸克网盘 → 配置"
+echo "  2) 填入 refresh_token / app_id / sign_key"
+echo "  3) 回「运行状态」点「校验凭据」，通过后点「挂载」"
+echo ""
+exit 0
+EOF
+
+cat > "$WORK/control/prerm" <<'EOF'
+#!/bin/sh
+# 卸载前停止服务、卸载挂载点
+[ -x /etc/init.d/quarkmount ] && /etc/init.d/quarkmount stop >/dev/null 2>&1
+[ -x /etc/init.d/quarkmount ] && /etc/init.d/quarkmount disable >/dev/null 2>&1
+MP=$(uci -q get quarkmount.quarkmount.mountpoint 2>/dev/null)
+[ -n "$MP" ] && umount "$MP" 2>/dev/null
+exit 0
+EOF
+
+cat > "$WORK/control/postrm" <<'EOF'
+#!/bin/sh
+# 卸载后清 LuCI 缓存
+rm -f /tmp/luci-indexcache* 2>/dev/null
+rm -rf /tmp/luci-modulecache 2>/dev/null
+# 注意：不删 /etc/config/quarkmount 和缓存目录，避免误删用户凭据与数据
+echo "配置文件 /etc/config/quarkmount 已保留；缓存目录未删除。"
+echo "如需彻底清理：rm -f /etc/config/quarkmount && rm -rf /etc/quarkmount"
+exit 0
+EOF
+
+chmod 0755 "$WORK"/control/preinst "$WORK"/control/postinst \
+           "$WORK"/control/prerm "$WORK"/control/postrm
+
+# ---------------------------------------------------------------- 打包
+say "4/4 打包"
+
+# control.tar.gz（必须 root:root，内容在归档根）
+( cd "$WORK/control" && tar -czf "$WORK/control.tar.gz" \
+	--owner=0 --group=0 --numeric-owner ./control ./conffiles \
+	./preinst ./postinst ./prerm ./postrm )
+
+# data.tar.gz（文件树相对 /）
+( cd "$WORK/data" && tar -czf "$WORK/data.tar.gz" \
+	--owner=0 --group=0 --numeric-owner . )
+
+# debian-binary
+printf '2.0\n' > "$WORK/debian-binary"
+
+# 组装 .ipk
+#
+# 注意：新版 opkg（2024 版，openwrt 24.10）的 .ipk 是 **gzip 压缩的 tar**，
+# 不是传统的 ar 归档。用 ar 打出来的包会报 "Malformed package file"。
+# 结构（tar 内）：
+#   ./debian-binary      内容 "2.0\n"
+#   ./data.tar.gz        文件树
+#   ./control.tar.gz     元信息与脚本
+rm -f "$IPK"
+( cd "$WORK" && tar -czf "$IPK" \
+	--owner=0 --group=0 --numeric-owner \
+	./debian-binary ./data.tar.gz ./control.tar.gz )
+
+# ---------------------------------------------------------------- 校验
+say "校验包结构"
+
+if ! tar -tzf "$IPK" 2>/dev/null | grep -q 'debian-binary'; then
+	echo "错误：包结构不正确（缺少 debian-binary）"
+	exit 1
+fi
+
+SIZE=$(du -h "$IPK" | awk '{print $1}')
+echo ""
+echo "  文件: $IPK"
+echo "  大小: $SIZE"
+echo "  架构: $ARCH"
+echo "  内容:"
+tar -tzf "$IPK" | sed 's/^/    /'
+echo ""
+echo "  文件树（$(wc -l < "$WORK/filelist") 个文件）:"
+sed 's/^/    /' "$WORK/filelist"
+
+rm -rf "$WORK"
+
+say "完成"
+echo ""
+echo "安装:  opkg install $IPK"
+echo "卸载:  opkg remove $PKG"
+echo "升级:  opkg install --force-reinstall $IPK"

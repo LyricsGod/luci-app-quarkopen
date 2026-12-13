@@ -1,0 +1,18 @@
+{
+	"luci-app-quarkmount": {
+		"description": "Grant UCI access for luci-app-quarkmount",
+		"read": {
+			"uci": [ "quarkmount" ],
+			"file": {
+				"/var/log/quarkmount.log": [ "read" ],
+				"/var/run/quarkmount.pid": [ "read" ]
+			}
+		},
+		"write": {
+			"uci": [ "quarkmount" ],
+			"file": {
+				"/var/log/quarkmount.log": [ "write" ]
+			}
+		}
+	}
+}
