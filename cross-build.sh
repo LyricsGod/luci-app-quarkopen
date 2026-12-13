@@ -1,84 +1,83 @@
 #!/bin/sh
-# cross-build.sh - 下载 musl 交叉工具链，编译并打包指定 OpenWrt 架构的 .ipk
+# cross-build.sh - 用 OpenWrt 官方 SDK 交叉编译并打包指定架构的 .ipk
 #
 # 用法:
 #   ./cross-build.sh aarch64_cortex-a53
-#   TOOLCHAINS=/opt/toolchains ./cross-build.sh mipsel_24kc
+#   VERSION=1.1.0 RELEASE=1 ./cross-build.sh mips_24kc
 #
-# 工具链来自 musl.cc 的预编译 cross 工具链。本程序只用标准 C + pthread +
-# dlopen(libcurl.so.4)，生成动态链接 musl 的二进制，与 OpenWrt 运行时兼容。
-# GitHub Actions 会缓存 .toolchains 目录，避免每次重复下载。
+# 工具链来自 OpenWrt 官方 release SDK（自带 musl 工具链），
+# 产出的二进制与 OpenWrt ABI 完全一致。SDK 按架构缓存到 .toolchains。
+# 需要宿主有 curl、tar、zstd（CI 里已 apt 安装）。
 
 set -e
 
 ARCH="$1"
-[ -n "$ARCH" ] || { echo "用法: cross-build.sh <ARCH>"; echo "支持: x86_64 aarch64_cortex-a53 arm_cortex-a7_neon-vfpv4 mips_24kc mipsel_24kc"; exit 1; }
+[ -n "$ARCH" ] || { echo "用法: cross-build.sh <ARCH>"; echo "支持: x86_64 aarch64_cortex-a53 arm_cortex-a7 mipsel_24kc mips_24kc"; exit 1; }
 
-# ARCH -> (工具链 tarball, gcc 前缀, 额外 CFLAGS)
+OW_VER="${OW_VER:-24.10.3}"
+
+# ARCH -> (target 路径, SDK 文件名前缀)
 case "$ARCH" in
     x86_64)
-        TB=x86_64-linux-musl-cross.tgz
-        PREFIX=x86_64-linux-musl
-        EXTRA=""
+        TARGET="x86/64"; SDKPFX="x86-64_gcc-13.3.0_musl"
         ;;
     aarch64_cortex-a53)
-        TB=aarch64-linux-musl-cross.tgz
-        PREFIX=aarch64-linux-musl
-        EXTRA=""
+        TARGET="armsr/armv8"; SDKPFX="armsr-armv8_gcc-13.3.0_musl"
         ;;
-    arm_cortex-a7_neon-vfpv4)
-        TB=armv7l-linux-musleabihf-cross.tgz
-        PREFIX=armv7l-linux-musleabihf
-        EXTRA="-march=armv7-a -mfpu=neon -mfloat-abi=hard"
-        ;;
-    mips_24kc)
-        TB=mips-linux-musl-cross.tgz
-        PREFIX=mips-linux-musl
-        EXTRA="-mabi=32"
+    arm_cortex-a7)
+        TARGET="armsr/armv7"; SDKPFX="armsr-armv7_gcc-13.3.0_musl_eabi"
         ;;
     mipsel_24kc)
-        TB=mipsel-linux-musl-cross.tgz
-        PREFIX=mipsel-linux-musl
-        EXTRA="-mabi=32"
+        TARGET="ramips/mt7621"; SDKPFX="ramips-mt7621_gcc-13.3.0_musl"
+        ;;
+    mips_24kc)
+        TARGET="ath79/generic"; SDKPFX="ath79-generic_gcc-13.3.0_musl"
         ;;
     *)
-        echo "未知架构: $ARCH"
-        exit 1
+        echo "未知架构: $ARCH"; exit 1
         ;;
 esac
 
+SDK_FILE="openwrt-sdk-${OW_VER}-${SDKPFX}.Linux-x86_64.tar.zst"
+SDK_URL="https://downloads.openwrt.org/releases/${OW_VER}/targets/${TARGET}/${SDK_FILE}"
+
 ROOT=$(cd "$(dirname "$0")" && pwd)
 TOOLCHAINS="${TOOLCHAINS:-$ROOT/.toolchains}"
-TC_DIR="$TOOLCHAINS/${PREFIX}cross"
+SDK_DIR="$TOOLCHAINS/sdk-$ARCH"
 
-echo "== 交叉编译 $ARCH (工具链 $PREFIX) =="
+echo "== 交叉编译 $ARCH (OpenWrt $OW_VER, target $TARGET) =="
 
 mkdir -p "$TOOLCHAINS"
-if [ ! -x "$TC_DIR/bin/${PREFIX}-gcc" ]; then
-    echo "1/3 下载工具链 $TB ..."
-    curl -fsSL "https://musl.cc/$TB" -o "$TOOLCHAINS/$TB"
-    echo "2/3 解压工具链 ..."
-    tar -xzf "$TOOLCHAINS/$TB" -C "$TOOLCHAINS"
-    rm -f "$TOOLCHAINS/$TB"
+if [ ! -d "$SDK_DIR" ]; then
+    echo "1/3 下载 OpenWrt SDK: $SDK_FILE"
+    curl -fsSL --retry 3 --retry-delay 5 "$SDK_URL" -o "$TOOLCHAINS/$SDK_FILE"
+    echo "2/3 解压 SDK ..."
+    mkdir -p "$SDK_DIR"
+    tar --zstd -xf "$TOOLCHAINS/$SDK_FILE" -C "$SDK_DIR" --strip-components=1
+    rm -f "$TOOLCHAINS/$SDK_FILE"
 else
-    echo "1/3 工具链已缓存，跳过下载"
+    echo "1/3 SDK 已缓存，跳过下载"
 fi
 
-CC="$TC_DIR/bin/${PREFIX}-gcc"
-STRIP="$TC_DIR/bin/${PREFIX}-strip"
-export PATH="$TC_DIR/bin:$PATH"
+# 自动定位 toolchain gcc / strip（SDK 目录结构可能随版本变化）
+CC=$(find "$SDK_DIR/staging_dir" -type f -path '*/bin/*-gcc' ! -name '*-gcc-*' | head -1)
+STRIP=$(find "$SDK_DIR/staging_dir" -type f -path '*/bin/*-strip' | head -1)
+[ -n "$CC" ] && [ -x "$CC" ] || { echo "找不到 SDK toolchain gcc"; find "$SDK_DIR/staging_dir" -maxdepth 3 -type d | head; exit 1; }
+TC_BIN=$(dirname "$CC")
+export PATH="$TC_BIN:$PATH"
+# SDK 工具链需要 STAGING_DIR 定位 sysroot，否则链接 libcurl 头文件等会告警
+export STAGING_DIR="$SDK_DIR/staging_dir"
+echo "    toolchain: $CC"
 
 cd "$ROOT"
 
-# 用环境变量传 CFLAGS，Makefile 里的 `CFLAGS += -D_GNU_SOURCE ...` 仍会追加；
-# 若用 make 命令行传 CFLAGS 会覆盖掉这些必需宏。
 echo "3/3 编译 + 打包 ..."
 make clean
-make CC="$CC" STRIP="$STRIP" ARCH_CFLAGS="$EXTRA"
+make CC="$CC" STRIP="${STRIP:-$TC_BIN/strip}"
 
-echo "=== 产物架构检查 ==="
-file quarkmount
+echo "=== 产物检查 ==="
+ls -lh quarkmount
 ARCH="$ARCH" ./build-ipk.sh
 
 echo ""
-echo "完成: $(ls -1 "$ROOT"/dist/*.ipk | tail -1)"
+echo "完成: $(ls -1 "$ROOT"/dist/quarkmount_*.ipk | tail -1)"

@@ -21,7 +21,7 @@ jobs:
         arch:
           - x86_64
           - aarch64_cortex-a53
-          - arm_cortex-a7_neon-vfpv4
+          - arm_cortex-a7
           - mips_24kc
           - mipsel_24kc
 
@@ -32,14 +32,14 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential file tar gzip curl binutils
+          sudo apt-get install -y build-essential file tar gzip curl binutils zstd
 
-      # musl.cc 工具链较大，按架构缓存；命中后跳过下载
+      # OpenWrt 官方 SDK 较大（~250MB），按架构缓存；命中后跳过下载
       - name: Cache cross toolchains
         uses: actions/cache@v4
         with:
           path: .toolchains
-          key: toolchain-${{ matrix.arch }}-v1
+          key: sdk-24.10.3-${{ matrix.arch }}-v1
 
       - name: Cross-compile and package
         run: |

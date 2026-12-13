@@ -291,16 +291,16 @@ tests/
 GitHub Actions 在 push / tag / 手动触发时为以下 OpenWrt 常见架构交叉编译，
 并把 `.ipk` 作为构建产物上传（打 tag 时同时发布到 Releases）：
 
-| 架构 | ARCH 标识 |
-|---|---|
-| x86_64 | `x86_64` |
-| ARMv8 (Cortex-A53/A72 等) | `aarch64_cortex-a53` |
-| ARMv7 (硬浮点) | `arm_cortex-a7_neon-vfpv4` |
-| MIPS 24Kc (大端) | `mips_24kc` |
-| MIPS 24Kc (小端) | `mipsel_24kc` |
+| 架构 | ARCH 标识 | OpenWrt target |
+|---|---|---|
+| x86_64 | `x86_64` | x86/64 |
+| ARMv8 (Cortex-A53/A72 等) | `aarch64_cortex-a53` | armsr/armv8 |
+| ARMv7 (硬浮点) | `arm_cortex-a7` | armsr/armv7 |
+| MIPS 74Kc (大端, ath79) | `mips_24kc` | ath79/generic |
+| MIPS 24Kc (小端, mt7621) | `mipsel_24kc` | ramips/mt7621 |
 
-交叉编译工具链由 `openwrt/sdk` 容器提供；也支持在自托管 runner 上设置
-`TOOLCHAIN_BASE` 指向本地 toolchain 目录来加速。
+交叉编译工具链来自 OpenWrt 官方 24.10 SDK（自带 musl 工具链），
+产出的二进制与 OpenWrt ABI 完全一致；SDK 按架构缓存在 `.toolchains`。
 
 ## 测试
 
