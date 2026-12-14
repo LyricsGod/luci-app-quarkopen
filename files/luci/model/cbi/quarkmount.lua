@@ -159,6 +159,13 @@ o = s:option(Value, "cache_min_free_mb", translate("磁盘保留空间（MB）")
 o.default = "2048"
 o.datatype = "uinteger"
 
+o = s:option(Value, "cache_evict_mb", translate("满后批量释放（MB）"),
+	translate("缓存达到容量上限时，一次性按最久未使用顺序释放这么多空间，" ..
+		"例如 5120（5GB）。避免每次只删一两个块导致频繁淘汰抖动。" ..
+		"填 0 表示只释放到刚好满足本次写入。"))
+o.default = "5120"
+o.datatype = "uinteger"
+
 -- ---------------------------------------------------------------- 其他
 o = s:option(Value, "attr_timeout", translate("属性缓存（秒）"),
 	translate("内核缓存文件属性的时间，调大后 ls 更快。这是 FUSE 层参数，" ..

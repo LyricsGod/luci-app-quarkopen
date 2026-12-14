@@ -83,6 +83,7 @@ typedef struct {
     char cache_dir[256];        /* 缓存根目录，必须在大容量盘上 */
     int cache_max_mb;           /* 缓存总容量上限（MB），0=不限 */
     int cache_min_free_mb;      /* 磁盘保留空间（MB），低于此值停止写缓存 */
+    int cache_evict_mb;         /* 触发淘汰时一次性释放的缓存量（MB），避免逐块抖动 */
     int dir_cache_persist;      /* 目录缓存是否落盘 */
     int dir_cache_ttl_hours;    /* 目录缓存有效期（小时），到期全量刷新 */
     int dir_cache_poll_min;     /* 目录轮询间隔（分钟），0=不轮询 */

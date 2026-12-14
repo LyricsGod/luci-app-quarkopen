@@ -28,6 +28,7 @@ static struct {
     int poll_min;
     int max_mb;
     int min_free_mb;
+    int evict_mb;           /* 满后一次性释放的水位（MB），0=只腾出所需空间 */
     int file_enable;
     int64_t block_size;
     char root[256];
@@ -141,6 +142,7 @@ int cache_init(const qm_config *cfg)
     C.poll_min = cfg->dir_cache_poll_min;
     C.max_mb = cfg->cache_max_mb;
     C.min_free_mb = cfg->cache_min_free_mb;
+    C.evict_mb = cfg->cache_evict_mb;
     C.persist_dir = cfg->dir_cache_persist;
     C.file_enable = cfg->file_cache_enable;
     C.block_size = (int64_t)(cfg->file_cache_block_kb > 0 ? cfg->file_cache_block_kb : 1024) * 1024;
@@ -787,19 +789,38 @@ int64_t cache_evict_for(int64_t need)
         int64_t limit_bytes = (int64_t)C.max_mb * 1024 * 1024;
         struct statvfs sv;
         int64_t free_mb = 0;
+        int64_t evict_bytes = (int64_t)C.evict_mb * 1024 * 1024;
+        int triggered;
 
         if (C.min_free_mb > 0 && statvfs(C.root, &sv) == 0)
             free_mb = (int64_t)sv.f_bavail * sv.f_frsize / (1024 * 1024);
 
-        /* 目标是腾出 need 字节（给即将写入的数据），
-         * 而不是仅仅回到上限——否则刚好卡在边界时永远差一块。 */
+        /* 满后一次性释放 evict_mb（默认 5GB），而不是每次只删刚够的
+         * 一两个块。逐块删除会让缓存长期贴在上限附近：每写入一块就要
+         * 重新全盘扫描 + 淘汰一块，造成频繁删除和 I/O 抖动，播放/扫描
+         * 期间还可能把刚取回的块立刻淘汰。批量释放留出缓冲区。 */
+        if (evict_bytes < 0)
+            evict_bytes = 0;
+        if (evict_bytes > 0 && C.max_mb > 0 && evict_bytes > limit_bytes / 2)
+            evict_bytes = limit_bytes / 2;  /* 至少保留一半容量，避免一次删空 */
+
+        triggered = 0;
+        if (C.max_mb > 0 && actual_bytes + need > limit_bytes)
+            triggered = 1;
+        if (C.min_free_mb > 0 && free_mb < C.min_free_mb)
+            triggered = 1;
+        if (!triggered) {
+            free(l.v);
+            return 0;
+        }
+
         for (i = 0; i < l.n; i++) {
-            int need_evict = 0;
+            int over = 0;
             if (C.max_mb > 0 && actual_bytes - freed + need > limit_bytes)
-                need_evict = 1;
+                over = 1;
             if (C.min_free_mb > 0 && free_mb + freed / 1048576 < C.min_free_mb)
-                need_evict = 1;
-            if (!need_evict)
+                over = 1;
+            if (!over && freed >= evict_bytes)
                 break;
             if (unlink(l.v[i].path) == 0) {
                 freed += l.v[i].size;

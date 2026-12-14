@@ -38,6 +38,8 @@ config quarkmount 'quarkmount'
 	option cache_max_mb '20480'
 	# 磁盘至少保留多少空闲（MB），低于此值停止写缓存
 	option cache_min_free_mb '2048'
+	# 缓存满后一次性释放多少空间（MB），避免逐块淘汰造成抖动
+	option cache_evict_mb '5120'
 	# 目录缓存是否落盘（重启后仍有效）
 	option dir_cache_persist '1'
 	# 目录缓存有效期（小时），到期自动全量刷新

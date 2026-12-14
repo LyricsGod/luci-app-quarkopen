@@ -496,6 +496,7 @@ void qm_config_defaults(qm_config *c)
     snprintf(c->cache_dir, sizeof(c->cache_dir), "/mnt/nvme0n1p5/quark-cache");
     c->cache_max_mb = 4096;
     c->cache_min_free_mb = 512;
+    c->cache_evict_mb = 5120;    /* 满后一次性释放 5GB，避免逐块淘汰抖动 */
     c->dir_cache_persist = 1;
     c->dir_cache_ttl_hours = 72;
     c->dir_cache_poll_min = 0;
@@ -575,6 +576,8 @@ int qm_config_load_uci(qm_config *c, const char *path)
     if (v) { c->cache_max_mb = atoi(v); free(v); }
     v = uci_get(path, sec, "cache_min_free_mb");
     if (v) { c->cache_min_free_mb = atoi(v); free(v); }
+    v = uci_get(path, sec, "cache_evict_mb");
+    if (v) { c->cache_evict_mb = atoi(v); free(v); }
     v = uci_get(path, sec, "dir_cache_persist");
     if (v) { c->dir_cache_persist = atoi(v); free(v); }
     v = uci_get(path, sec, "dir_cache_ttl_hours");
@@ -622,6 +625,7 @@ int qm_config_load_env(qm_config *c)
     ENVS("QM_ROOT_ID", root_folder_id);
     ENVS("QM_CACHE_DIR", cache_dir);
     ENVI("QM_CACHE_MAX_MB", cache_max_mb);
+    ENVI("QM_CACHE_EVICT_MB", cache_evict_mb);
     ENVI("QM_FILE_CACHE", file_cache_enable);
     ENVS("QM_LOG_FILE", log_file);
     ENVS("QM_LOG_LEVEL", log_level);
@@ -641,9 +645,9 @@ void qm_config_dump(const qm_config *c)
     LOGI("config: api=%s online=%s mountpoint=%s root=%s rw=%d cache_ttl=%d",
          c->api_url, c->use_online_api ? "yes" : "no", c->mountpoint,
          c->root_folder_id, c->allow_write, c->cache_ttl);
-    LOGI("config: cache_dir=%s max=%dMB min_free=%dMB dir_persist=%d ttl=%dh poll=%dmin "
+    LOGI("config: cache_dir=%s max=%dMB min_free=%dMB evict=%dMB dir_persist=%d ttl=%dh poll=%dmin "
          "file_cache=%d block=%dKB",
-         c->cache_dir, c->cache_max_mb, c->cache_min_free_mb, c->dir_cache_persist,
+         c->cache_dir, c->cache_max_mb, c->cache_min_free_mb, c->cache_evict_mb, c->dir_cache_persist,
          c->dir_cache_ttl_hours, c->dir_cache_poll_min, c->file_cache_enable,
          c->file_cache_block_kb);
     if (c->refresh_count > 0) {

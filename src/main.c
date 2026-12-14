@@ -574,6 +574,7 @@ int main(int argc, char **argv)
         printf("缓存目录 : %s\n", g_cfg.cache_dir);
         printf("容量上限 : %d MB\n", g_cfg.cache_max_mb);
         printf("保留空间 : %d MB\n", g_cfg.cache_min_free_mb);
+        printf("满后释放 : %d MB\n", g_cfg.cache_evict_mb);
         printf("文件缓存 : %s\n", g_cfg.file_cache_enable ? "开启" : "关闭");
         printf("块大小   : %d KB\n", g_cfg.file_cache_block_kb);
         printf("目录缓存 : %s，TTL %d 小时，轮询 %d 分钟\n",
