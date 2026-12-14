@@ -185,7 +185,13 @@ static void reply_err(uint64_t unique, int err)
     oh.len = sizeof(oh);
     oh.error = -err;
     oh.unique = unique;
-    write_all(g_fs.fuse_fd, &oh, sizeof(oh));
+    /* 必须与 reply_ok 一样先加锁再写：/dev/fuse 的回复是并发写的，
+     * 不加锁会与其它线程的 writev 交错损坏回复；之前这里漏了 lock
+     * 却还在末尾 unlock，属于解锁未持有的锁，会把别的线程的锁提前
+     * 释放，最终导致 FUSE 请求丢失回复、Jellyfin 卡在 lookup 永不返回。 */
+    pthread_mutex_lock(&g_reply_lock);
+    if (write_all(g_fs.fuse_fd, &oh, sizeof(oh)) != 0)
+        LOGD("reply_err write failed: %s", strerror(errno));
     pthread_mutex_unlock(&g_reply_lock);
 }
 
