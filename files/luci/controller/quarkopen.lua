@@ -1,9 +1,9 @@
 --[[
-LuCI - 夸克网盘挂载（quarkmount）
+LuCI - 夸克网盘挂载（quarkopen）
 controller：菜单、状态页、挂载/卸载/校验/测试动作
 ]]--
 
-module("luci.controller.quarkmount", package.seeall)
+module("luci.controller.quarkopen", package.seeall)
 
 local util = require "luci.util"
 local i18n = require "luci.i18n"
@@ -30,11 +30,11 @@ local http = require "luci.http"
 local dsp  = require "luci.dispatcher"
 local fs   = require "nixio.fs"
 
-local UCI     = "quarkmount"
-local SEC     = "quarkmount"
-local BIN     = "/usr/bin/quarkmount"
-local INITD   = "/etc/init.d/quarkmount"
-local PIDFILE = "/var/run/quarkmount.pid"
+local UCI     = "quarkopen"
+local SEC     = "quarkopen"
+local BIN     = "/usr/bin/quarkopen"
+local INITD   = "/etc/init.d/quarkopen"
+local PIDFILE = "/var/run/quarkopen.pid"
 local FLASH_TTL = 300
 
 -- _() 只在 index() 作用域内由 LuCI 注入，模块级函数里调用会报
@@ -88,7 +88,7 @@ end
 -- 原来按 session id 分文件，但 ucode 版 LuCI 里 dsp.context 可能为 nil，
 -- 取不到真实 sid 时全部落到 "anon"，读写路径不一致就看不到提示，
 -- 表现为"点了按钮没反应"。这里改成固定文件名，简单可靠。
-local FLASH_FILE = "/tmp/quarkmount-flash"
+local FLASH_FILE = "/tmp/quarkopen-flash"
 
 local function flash(msg, kind)
 	local fh = io.open(FLASH_FILE, "w")
@@ -110,7 +110,7 @@ end
 
 -- 清理残留的旧 flash 文件（按会话分文件时期留下的）
 local function flash_sweep()
-	local ok, p = pcall(io.popen, "ls -1 /tmp/quarkmount-flash.* 2>/dev/null")
+	local ok, p = pcall(io.popen, "ls -1 /tmp/quarkopen-flash.* 2>/dev/null")
 	if not ok or not p then return end
 	local now = os.time()
 	local okfs, nfs = pcall(require, "nixio.fs")
@@ -136,7 +136,7 @@ local function collect()
 	d.allowother = uci_get("allow_other", "1")
 	d.cachettl   = uci_get("cache_ttl", "15")
 	d.attrtmo    = uci_get("attr_timeout", "60")
-	d.logfile    = uci_get("log_file", "/var/log/quarkmount.log")
+	d.logfile    = uci_get("log_file", "/var/log/quarkopen.log")
 	d.loglevel   = uci_get("log_level", "info")
 	d.has_token  = (uci_get("refresh_token", "") ~= "")
 	d.has_app    = (uci_get("app_id", "") ~= "")
@@ -216,7 +216,7 @@ local function collect()
 		d.saved_paths = {}
 		pcall(function()
 			local c = require("luci.model.uci").cursor()
-			c:foreach(UCI, "quarkmount", function(sec)
+			c:foreach(UCI, "quarkopen", function(sec)
 				if type(sec.refresh_path) == "table" then
 					for _, v in ipairs(sec.refresh_path) do
 						if v and v ~= "" then
@@ -290,37 +290,37 @@ function index()
 		root.dependent = false
 	end
 
-	local page = node("admin", "nas", "quarkmount")
+	local page = node("admin", "nas", "quarkopen")
 	page.target    = firstchild()
 	page.title     = _("夸克网盘")
 	page.order     = 60
 	page.dependent = true
 
-	entry({"admin", "nas", "quarkmount", "status"},
+	entry({"admin", "nas", "quarkopen", "status"},
 		call("action_status"), _("运行状态"), 10).leaf = true
-	entry({"admin", "nas", "quarkmount", "config"},
-		cbi("quarkmount"), _("配置"), 20).leaf = true
+	entry({"admin", "nas", "quarkopen", "config"},
+		cbi("quarkopen"), _("配置"), 20).leaf = true
 
-	entry({"admin", "nas", "quarkmount", "mount"},   post("action_mount")).leaf   = true
-	entry({"admin", "nas", "quarkmount", "umount"},  post("action_umount")).leaf  = true
-	entry({"admin", "nas", "quarkmount", "restart"}, post("action_restart")).leaf = true
-	entry({"admin", "nas", "quarkmount", "check"},   post("action_check")).leaf   = true
-	entry({"admin", "nas", "quarkmount", "log"},     post("action_log")).leaf     = true
-	entry({"admin", "nas", "quarkmount", "clearlog"},post("action_clearlog")).leaf= true
-	entry({"admin", "nas", "quarkmount", "cacherefresh"},post("action_cacherefresh")).leaf = true
-	entry({"admin", "nas", "quarkmount", "cachepurge"},  post("action_cachepurge")).leaf   = true
-	entry({"admin", "nas", "quarkmount", "refreshlayers"},post("action_refreshlayers")).leaf = true
-	entry({"admin", "nas", "quarkmount", "refreshsaved"}, post("action_refreshsaved")).leaf  = true
+	entry({"admin", "nas", "quarkopen", "mount"},   post("action_mount")).leaf   = true
+	entry({"admin", "nas", "quarkopen", "umount"},  post("action_umount")).leaf  = true
+	entry({"admin", "nas", "quarkopen", "restart"}, post("action_restart")).leaf = true
+	entry({"admin", "nas", "quarkopen", "check"},   post("action_check")).leaf   = true
+	entry({"admin", "nas", "quarkopen", "log"},     post("action_log")).leaf     = true
+	entry({"admin", "nas", "quarkopen", "clearlog"},post("action_clearlog")).leaf= true
+	entry({"admin", "nas", "quarkopen", "cacherefresh"},post("action_cacherefresh")).leaf = true
+	entry({"admin", "nas", "quarkopen", "cachepurge"},  post("action_cachepurge")).leaf   = true
+	entry({"admin", "nas", "quarkopen", "refreshlayers"},post("action_refreshlayers")).leaf = true
+	entry({"admin", "nas", "quarkopen", "refreshsaved"}, post("action_refreshsaved")).leaf  = true
 
 end
 
 local function back()
-	http.redirect(dsp.build_url("admin/nas/quarkmount/status"))
+	http.redirect(dsp.build_url("admin/nas/quarkopen/status"))
 end
 
 function action_status()
 	flash_sweep()
-	luci.template.render("quarkmount/status", collect())
+	luci.template.render("quarkopen/status", collect())
 end
 
 function action_mount()
@@ -339,7 +339,7 @@ end
 
 function action_umount()
 	-- 必须用 init.d 停：它会让 procd 停止托管。
-	-- 直接 quarkmount stop 只杀进程，procd 按 respawn 5 秒内就拉回来，
+	-- 直接 quarkopen stop 只杀进程，procd 按 respawn 5 秒内就拉回来，
 	-- 用户看到的现象就是"点卸载没反应"。
 	local out = sh([[ ]] .. INITD .. [[ stop 2>&1]])
 	-- init.d stop 不返回挂载信息，补一条自己的状态说明
@@ -375,7 +375,7 @@ function action_check()
 end
 
 function action_log()
-	local f = uci_get("log_file", "/var/log/quarkmount.log")
+	local f = uci_get("log_file", "/var/log/quarkopen.log")
 	local body = util.exec([[tail -200 ]] .. q(f) .. [[ 2>/dev/null]]) or ""
 	http.prepare_content("text/plain; charset=utf-8")
 	-- 直接走 L.print，少一层 http.write 的中间调用；
@@ -393,7 +393,7 @@ end
 -- 全盘重建会发几百个网盘请求，可能触发限流。
 -- 加两道保护：必须是 POST，且必须带确认标记，避免误触发。
 function action_cacherefresh()
-	local logf = "/var/log/quarkmount-rebuild.log"
+	local logf = "/var/log/quarkopen-rebuild.log"
 	if http.formvalue("confirm") ~= "1" then
 		flash(tr("重建全盘目录缓存需要确认，请从状态页按钮操作"), "error")
 		back()
@@ -414,7 +414,7 @@ end
 
 -- 按层级刷新：默认层数从配置读，也可在状态页临时指定层数
 function action_refreshlayers()
-	local logf = "/var/log/quarkmount-refresh.log"
+	local logf = "/var/log/quarkopen-refresh.log"
 	local layers = http.formvalue("layers") or ""
 	local path = http.formvalue("path") or ""
 	local running = sh([[ ]] .. BIN .. [[ cachestatus 2>/dev/null | grep -c '正在重建']])
@@ -438,7 +438,7 @@ end
 
 -- 刷新配置里保存的所有路径
 function action_refreshsaved()
-	local logf = "/var/log/quarkmount-refresh.log"
+	local logf = "/var/log/quarkopen-refresh.log"
 	local running = sh([[ ]] .. BIN .. [[ cachestatus 2>/dev/null | grep -c '正在重建']])
 	if running == "1" then
 		flash(tr("已有刷新任务在跑，请等待完成"))
@@ -459,7 +459,7 @@ function action_cachepurge()
 end
 
 function action_clearlog()
-	local f = uci_get("log_file", "/var/log/quarkmount.log")
+	local f = uci_get("log_file", "/var/log/quarkopen.log")
 	sh([[: > ]] .. q(f) .. [[ 2>/dev/null]])
 	flash(tr("日志已清空"))
 	back()

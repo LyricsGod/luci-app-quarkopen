@@ -193,7 +193,7 @@ static void test_uci(void)
         ck("写临时 UCI 文件", 0, path);
         return;
     }
-    fputs("config quarkmount 'quarkmount'\n"
+    fputs("config quarkopen 'quarkopen'\n"
           "\toption mountpoint '/mnt/quark'\n"
           "\toption refresh_token 'abc123'\n"
           "\toption cache_ttl '30'\n"
@@ -201,13 +201,13 @@ static void test_uci(void)
     fclose(fp);
 
     {
-        char *v = uci_get(path, "quarkmount", "mountpoint");
+        char *v = uci_get(path, "quarkopen", "mountpoint");
         ck_str("uci 读取 mountpoint", v ? v : "", "/mnt/quark");
         free(v);
-        v = uci_get(path, "quarkmount", "refresh_token");
+        v = uci_get(path, "quarkopen", "refresh_token");
         ck_str("uci 读取 refresh_token", v ? v : "", "abc123");
         free(v);
-        v = uci_get(path, "quarkmount", "nonexistent");
+        v = uci_get(path, "quarkopen", "nonexistent");
         ck("uci 不存在返回 NULL", v == NULL, "");
         free(v);
     }
@@ -227,7 +227,7 @@ static void test_uci(void)
 
 int main(void)
 {
-    printf("== quarkmount 单元测试 ==\n");
+    printf("== quarkopen 单元测试 ==\n");
     qm_log_set_level(QM_ERR);
 
     test_hash();

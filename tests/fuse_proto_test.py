@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """FUSE 协议级联调：用 socketpair 假装内核，按真实 ABI 收发 FUSE 请求。
 
-不需要 /dev/fuse，也不需要 mount 权限；验证 quarkmount 的 opcode 处理、
+不需要 /dev/fuse，也不需要 mount 权限；验证 quarkopen 的 opcode 处理、
 回复长度、entry/attr 内容、readdir 打包、以及真实 Quark API 数据。
 """
 import json
@@ -159,9 +159,9 @@ def parse_dirents(buf):
 
 
 def main():
-    cfg = sys.argv[1] if len(sys.argv) > 1 else "_test/quarkmount"
-    binary = "./quarkmount"
-    print("== 启动 quarkmount（FUSE 协议级联调）==")
+    cfg = sys.argv[1] if len(sys.argv) > 1 else "_test/quarkopen"
+    binary = "./quarkopen"
+    print("== 启动 quarkopen（FUSE 协议级联调）==")
     s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     env = dict(os.environ)
     env["QM_CONFIG"] = cfg
@@ -323,7 +323,7 @@ def main():
                 dirnode = struct.unpack_from("<Q", body, 0)[0]
                 check("MKDIR 返回 nodeid", dirnode > 1, "nodeid=%d" % dirnode)
 
-                payload = b"hello from quarkmount fuse\n" * 3
+                payload = b"hello from quarkopen fuse\n" * 3
                 err, body = k.create(dirnode, "w.txt")
                 check("CREATE 成功", err == 0, "err=%d" % err)
                 if err == 0:

@@ -48,7 +48,7 @@
 		if (!l || !p || !fl || !fp) return;
 		fl.value = l.value;
 		fp.value = p.value;
-		qm_post('<%=url('admin/nas/quarkmount/refreshlayers')%>');
+		qm_post('<%=url('admin/nas/quarkopen/refreshlayers')%>');
 	}
 	// 自绘确认框：原生 confirm() 是同步阻塞的，某些环境（远程会话、
 	// 浏览器策略、自动化工具）会直接返回 false 或挂起，导致按钮"点了没反应"。
@@ -112,7 +112,7 @@
 	}
 	function qm_tail() {
 		var x = new XMLHttpRequest();
-		x.open('POST', '<%=url("admin/nas/quarkmount/log")%>', true);
+		x.open('POST', '<%=url("admin/nas/quarkopen/log")%>', true);
 		x.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
 		x.onreadystatechange = function() {
 			if (x.readyState != 4) return;
@@ -242,16 +242,16 @@
 			<% if mounted then %>
 				<!-- 已挂载：主操作是卸载，另给重新挂载（进程卡住或改过配置时用） -->
 				<input type="button" class="cbi-button cbi-button-reset" value="<%:卸载%>"
-					onclick="qm_ask('<%:确定卸载？卸载后 Jellyfin 将读取不到网盘内容，数据不受影响。%>', function(){ qm_post('<%=url('admin/nas/quarkmount/umount')%>'); })" />
+					onclick="qm_ask('<%:确定卸载？卸载后 Jellyfin 将读取不到网盘内容，数据不受影响。%>', function(){ qm_post('<%=url('admin/nas/quarkopen/umount')%>'); })" />
 				<input type="button" class="cbi-button" value="<%:重新挂载%>"
-					onclick="qm_post('<%=url('admin/nas/quarkmount/restart')%>')" />
+					onclick="qm_post('<%=url('admin/nas/quarkopen/restart')%>')" />
 				<span class="qm-sub" style="display:inline">
 					<%:挂载点无响应、或改过配置后，用「重新挂载」重启挂载进程。%>
 				</span>
 			<% else %>
 				<!-- 未挂载：主操作是挂载 -->
 				<input type="button" class="cbi-button cbi-button-apply" value="<%:挂载%>"
-					onclick="qm_post('<%=url('admin/nas/quarkmount/mount')%>')" />
+					onclick="qm_post('<%=url('admin/nas/quarkopen/mount')%>')" />
 				<span class="qm-sub" style="display:inline">
 					<%:挂载前请先在「配置」页填好 Refresh Token / App ID / Sign Key。%>
 				</span>
@@ -260,7 +260,7 @@
 
 		<div class="qm-block">
 			<input type="button" class="cbi-button" value="<%:校验凭据%>"
-				onclick="qm_post('<%=url('admin/nas/quarkmount/check')%>')" />
+				onclick="qm_post('<%=url('admin/nas/quarkopen/check')%>')" />
 			<input type="button" class="cbi-button" value="<%:刷新页面%>"
 				onclick="window.location.reload()" />
 			<span class="qm-sub" style="display:inline">
@@ -434,7 +434,7 @@
 			<div class="qm-label"><%:刷新保存的路径%></div>
 			<div class="qm-value">
 				<input type="button" class="cbi-button cbi-button-apply" value="<%:一键刷新全部保存路径%>"
-					onclick="qm_ask('<%:将依次刷新配置里保存的所有路径。确定开始？%>', function(){ qm_post('<%=url('admin/nas/quarkmount/refreshsaved')%>'); })" />
+					onclick="qm_ask('<%:将依次刷新配置里保存的所有路径。确定开始？%>', function(){ qm_post('<%=url('admin/nas/quarkopen/refreshsaved')%>'); })" />
 				<div class="qm-sub">
 					<%:按各路径自己配置的层数依次刷新，适合设好常用目录后定期点一下。%>
 				</div>
@@ -445,9 +445,9 @@
 			<div class="qm-label"><%:全盘操作%></div>
 			<div class="qm-value">
 				<input type="button" class="cbi-button" value="<%:重建全盘目录缓存%>"
-					onclick="qm_ask('<%:将递归遍历整个网盘的所有目录并缓存，几百个目录需要几分钟，请求量大可能触发网盘限流。确定开始？%>', function(){ qm_post('<%=url('admin/nas/quarkmount/cacherefresh')%>', true); })" />
+					onclick="qm_ask('<%:将递归遍历整个网盘的所有目录并缓存，几百个目录需要几分钟，请求量大可能触发网盘限流。确定开始？%>', function(){ qm_post('<%=url('admin/nas/quarkopen/cacherefresh')%>', true); })" />
 				<input type="button" class="cbi-button cbi-button-reset" value="<%:清空缓存%>"
-					onclick="qm_ask('<%:确定清空全部缓存？已缓存的视频块会被删除。%>', function(){ qm_post('<%=url('admin/nas/quarkmount/cachepurge')%>'); })" />
+					onclick="qm_ask('<%:确定清空全部缓存？已缓存的视频块会被删除。%>', function(){ qm_post('<%=url('admin/nas/quarkopen/cachepurge')%>'); })" />
 				<div class="qm-sub">
 					<%:全盘重建会遍历所有目录，耗时较长且请求量大（可能触发网盘限流）；日常用上面的按层刷新即可。%>
 				</div>
@@ -487,7 +487,7 @@
 		<div class="qm-block">
 			<input type="button" class="cbi-button" value="<%:读取日志%>" onclick="qm_tail()" />
 			<input type="button" class="cbi-button cbi-button-reset" value="<%:清空日志%>"
-				onclick="qm_post('<%=url('admin/nas/quarkmount/clearlog')%>')" />
+				onclick="qm_post('<%=url('admin/nas/quarkopen/clearlog')%>')" />
 		</div>
 
 		<pre id="qm_logbox" class="qm-pre"><%=pcdata(logtail)%></pre>

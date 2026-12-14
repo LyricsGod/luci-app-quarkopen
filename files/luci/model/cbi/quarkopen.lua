@@ -1,16 +1,16 @@
 --[[
-LuCI - 夸克网盘挂载（quarkmount）
+LuCI - 夸克网盘挂载（quarkopen）
 配置页：凭据、挂载点、性能参数
 ]]--
 
 local m, s, o
 
-m = Map("quarkmount", translate("夸克网盘挂载"),
+m = Map("quarkopen", translate("夸克网盘挂载"),
 	translate("通过夸克网盘开放 API 直接挂载到本地（自研 FUSE 实现，不依赖 rclone / OpenList）。" ..
 		"填好凭据后到「运行状态」页点「挂载」即可。"))
 
 -- ============================================================ 开关
-s = m:section(NamedSection, "quarkmount", "quarkmount", translate("基本设置"))
+s = m:section(NamedSection, "quarkopen", "quarkopen", translate("基本设置"))
 s.addremove = false
 s.anonymous = false
 
@@ -20,7 +20,7 @@ o.rmempty = false
 o.description = translate("打开后路由器重启会自动挂载。改完保存并应用才会生效。")
 
 -- ============================================================ 凭据
-s = m:section(NamedSection, "quarkmount", "quarkmount", translate("夸克开放平台凭据"))
+s = m:section(NamedSection, "quarkopen", "quarkopen", translate("夸克开放平台凭据"))
 s.addremove = false
 s.anonymous = false
 
@@ -59,7 +59,7 @@ o:depends("use_online_api", "1")
 o.description = translate("中转服务地址。自己搭的话填自己的。")
 
 -- ============================================================ 挂载
-s = m:section(NamedSection, "quarkmount", "quarkmount", translate("挂载设置"))
+s = m:section(NamedSection, "quarkopen", "quarkopen", translate("挂载设置"))
 s.addremove = false
 s.anonymous = false
 
@@ -86,7 +86,7 @@ o.description = translate("打开后整个挂载点不可写，避免误删网�
 -- ============================================================ 缓存
 -- 原来分成「性能与缓存」「磁盘缓存」两块，参数语义重复、容易混淆。
 -- 合并成一块，按功能分组：目录缓存 / 文件块缓存 / 容量控制。
-s = m:section(NamedSection, "quarkmount", "quarkmount", translate("缓存"))
+s = m:section(NamedSection, "quarkopen", "quarkopen", translate("缓存"))
 
 s.addremove = false
 s.anonymous = false
@@ -180,7 +180,7 @@ o.default = "1024"
 o.datatype = "uinteger"
 
 -- ============================================================ 按层刷新
-s = m:section(NamedSection, "quarkmount", "quarkmount", translate("按层刷新"),
+s = m:section(NamedSection, "quarkopen", "quarkopen", translate("按层刷新"),
 	translate("不想每次全盘重建时，可以只刷新指定目录往下若干层。" ..
 		"把常用的目录保存下来，状态页可以一键刷新。"))
 s.addremove = false
@@ -199,7 +199,7 @@ o.placeholder = "/动漫 2"
 o.rmempty = true
 
 -- ============================================================ 日志
-s = m:section(NamedSection, "quarkmount", "quarkmount", translate("日志"))
+s = m:section(NamedSection, "quarkopen", "quarkopen", translate("日志"))
 s.addremove = false
 s.anonymous = false
 
@@ -211,7 +211,7 @@ o:value("debug", translate("调试（很啰嗦）"))
 o.default = "info"
 
 o = s:option(Value, "log_file", translate("日志文件"))
-o.default = "/var/log/quarkmount.log"
+o.default = "/var/log/quarkopen.log"
 o.description = translate("注意 /var 是内存盘，重启会清空。要长期保存请改到 /mnt 下的路径。")
 
 o = s:option(Flag, "debug", translate("调试模式"))

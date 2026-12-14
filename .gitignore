@@ -1,6 +1,6 @@
 # 编译产物（只忽略根目录的二进制，不忽略同名配置/视图目录）
 *.o
-/quarkmount
+/quarkopen
 dist/
 .ipk-build/
 .toolchains/

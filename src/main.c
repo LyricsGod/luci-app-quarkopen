@@ -1,13 +1,13 @@
-/* main.c - quarkmount 主程序
+/* main.c - quarkopen 主程序
  *
  * 用法：
- *   quarkmount run          前台运行并挂载（调试）
- *   quarkmount daemon       后台运行并挂载
- *   quarkmount stop         卸载并退出
- *   quarkmount status       查看状态
- *   quarkmount check        只校验登录
- *   quarkmount ls [path]    列出目录（不进 FUSE，直接打 API）
- *   quarkmount get <remote> <local>   直接下载一个文件
+ *   quarkopen run          前台运行并挂载（调试）
+ *   quarkopen daemon       后台运行并挂载
+ *   quarkopen stop         卸载并退出
+ *   quarkopen status       查看状态
+ *   quarkopen check        只校验登录
+ *   quarkopen ls [path]    列出目录（不进 FUSE，直接打 API）
+ *   quarkopen get <remote> <local>   直接下载一个文件
  */
 #include "cache.h"
 #include "fs.h"
@@ -31,7 +31,7 @@
 #include <unistd.h>
 
 #define QM_VERSION "1.0.0"
-#define QM_PIDFILE "/var/run/quarkmount.pid"
+#define QM_PIDFILE "/var/run/quarkopen.pid"
 
 static qm_config g_cfg;
 static volatile sig_atomic_t g_stop = 0;
@@ -56,7 +56,7 @@ static void apply_config_to_quark(qquark *q)
 
 static void save_token_state(qquark *q)
 {
-    const char *path = g_cfg.state_file[0] ? g_cfg.state_file : "/etc/quarkmount/state.json";
+    const char *path = g_cfg.state_file[0] ? g_cfg.state_file : "/etc/quarkopen/state.json";
     FILE *fp;
     char dir[256];
     char *slash;
@@ -85,7 +85,7 @@ static void save_token_state(qquark *q)
 
 static void load_token_state(qquark *q)
 {
-    const char *path = g_cfg.state_file[0] ? g_cfg.state_file : "/etc/quarkmount/state.json";
+    const char *path = g_cfg.state_file[0] ? g_cfg.state_file : "/etc/quarkopen/state.json";
     FILE *fp;
     char *buf;
     long len;
@@ -397,7 +397,7 @@ static int cmd_run(int background)
     if (!is_mounted(g_cfg.mountpoint)) {
         /* 无需先建挂载点，qm_fs_run 会建 */
     } else {
-        fprintf(stderr, "%s 已挂载，先 quarkmount stop\n", g_cfg.mountpoint);
+        fprintf(stderr, "%s 已挂载，先 quarkopen stop\n", g_cfg.mountpoint);
         return 1;
     }
 
@@ -431,7 +431,7 @@ static int cmd_run(int background)
                 return 0;
             }
             printf("挂载失败，检查日志 %s\n",
-                   g_cfg.log_file[0] ? g_cfg.log_file : "/var/log/quarkmount.log");
+                   g_cfg.log_file[0] ? g_cfg.log_file : "/var/log/quarkopen.log");
             return 1;
         }
         setsid();
@@ -494,7 +494,7 @@ static int cmd_status(void)
 
 static void usage(const char *prog)
 {
-    printf("quarkmount %s - 夸克网盘 Open API 直挂 FUSE\n\n", QM_VERSION);
+    printf("quarkopen %s - 夸克网盘 Open API 直挂 FUSE\n\n", QM_VERSION);
     printf("用法: %s <命令> [参数]\n\n", prog);
     printf("  run                 前台运行并挂载\n");
     printf("  daemon              后台运行并挂载\n");
@@ -510,7 +510,7 @@ static void usage(const char *prog)
     printf("  refreshlayers [层数] [路径]   按层级刷新（默认 2 层，根目录）\n");
     printf("  refreshsaved        刷新配置里保存的所有路径\n");
     printf("  version             版本\n");
-    printf("\n配置: /etc/config/quarkmount，或环境变量 QM_*\n");
+    printf("\n配置: /etc/config/quarkopen，或环境变量 QM_*\n");
 }
 
 int main(int argc, char **argv)
@@ -814,7 +814,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (strcmp(cmd, "version") == 0) {
-        printf("quarkmount %s\n", QM_VERSION);
+        printf("quarkopen %s\n", QM_VERSION);
         return 0;
     }
     usage(argv[0]);

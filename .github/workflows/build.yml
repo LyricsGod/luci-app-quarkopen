@@ -62,12 +62,12 @@ jobs:
           RELEASE: "1"
 
       - name: List artifacts
-        run: ls -lh dist/*.ipk && file quarkmount
+        run: ls -lh dist/*.ipk && file quarkopen
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: quarkmount-${{ matrix.arch }}
+          name: quarkopen-${{ matrix.arch }}
           path: dist/*.ipk
           if-no-files-found: error
 

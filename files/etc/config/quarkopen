@@ -1,8 +1,8 @@
-config quarkmount 'quarkmount'
+config quarkopen 'quarkopen'
 	option enabled '0'
 
 	# ---- 夸克开放平台凭据（从 openapi.quark.cn 应用里拿）----
-	# refresh_token：必填，长期凭据，会自动刷新并写回 /etc/quarkmount/state.json
+	# refresh_token：必填，长期凭据，会自动刷新并写回 /etc/quarkopen/state.json
 	option refresh_token ''
 	option access_token ''
 	option app_id ''
@@ -64,7 +64,7 @@ config quarkmount 'quarkmount'
 	#   list refresh_path '/剧集'
 
 	# ---- 日志 ----
-	option log_file '/var/log/quarkmount.log'
+	option log_file '/var/log/quarkopen.log'
 	option log_level 'info'
 	option debug '0'
-	option state_file '/etc/quarkmount/state.json'
+	option state_file '/etc/quarkopen/state.json'

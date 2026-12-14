@@ -1,5 +1,5 @@
 #!/bin/sh
-# build-ipk.sh - 把 quarkmount 打包成 OpenWrt opkg 安装包（.ipk）
+# build-ipk.sh - 把 quarkopen 打包成 OpenWrt opkg 安装包（.ipk）
 #
 # .ipk 本质是一个 ar 归档，里面三个成员：
 #   debian-binary     固定内容 "2.0\n"
@@ -11,11 +11,12 @@
 #   ARCH=aarch64_cortex-a53 ./build-ipk.sh   指定目标架构
 #   VERSION=1.1.0 ./build-ipk.sh    指定版本
 #
-# 产出：dist/quarkmount_<version>_<arch>.ipk
+# 产出：dist/quarkopen_<version>_<arch>.ipk
 
 set -e
 
-PKG=quarkmount
+PKG=luci-app-quarkopen
+APP=quarkopen
 VERSION="${VERSION:-1.0.0}"
 RELEASE="${RELEASE:-1}"
 # ARCH = opkg 架构名（写进 control 的 Architecture 字段，必须精确匹配设备，
@@ -35,7 +36,7 @@ IPK="$DIST/${PKG}_${VERSION}-${RELEASE}_${ARCH_LABEL}.ipk"
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 
 # ---------------------------------------------------------------- 前置检查
-[ -f "$HERE/quarkmount" ] || { echo "错误：找不到 ./quarkmount，先执行 make"; exit 1; }
+[ -f "$HERE/quarkopen" ] || { echo "错误：找不到 ./quarkopen，先执行 make"; exit 1; }
 for t in ar tar gzip; do
 	command -v $t >/dev/null 2>&1 || { echo "错误：缺少打包工具 $t"; exit 1; }
 done
@@ -52,38 +53,38 @@ D="$WORK/data"
 mkdir -p "$D/usr/bin"
 mkdir -p "$D/etc/init.d"
 mkdir -p "$D/etc/config"
-mkdir -p "$D/etc/quarkmount"
+mkdir -p "$D/etc/quarkopen"
 mkdir -p "$D/usr/lib/lua/luci/controller"
 mkdir -p "$D/usr/lib/lua/luci/model/cbi"
-mkdir -p "$D/usr/lib/lua/luci/view/$PKG"
+mkdir -p "$D/usr/lib/lua/luci/view/$APP"
 mkdir -p "$D/usr/share/rpcd/acl.d"
 
 # 二进制
-cp -f quarkmount "$D/usr/bin/$PKG"
-chmod 0755 "$D/usr/bin/$PKG"
+cp -f quarkopen "$D/usr/bin/$APP"
+chmod 0755 "$D/usr/bin/$APP"
 
 # 服务脚本
-cp -f files/etc/init.d/$PKG "$D/etc/init.d/$PKG"
-chmod 0755 "$D/etc/init.d/$PKG"
+cp -f files/etc/init.d/$APP "$D/etc/init.d/$APP"
+chmod 0755 "$D/etc/init.d/$APP"
 
 # 默认配置（作为 conffile，升级时保留用户修改）
-cp -f files/etc/config/$PKG "$D/etc/config/$PKG"
-chmod 0600 "$D/etc/config/$PKG"
+cp -f files/etc/config/$APP "$D/etc/config/$APP"
+chmod 0600 "$D/etc/config/$APP"
 
 # 状态目录（存刷新后的 token）
-chmod 0700 "$D/etc/quarkmount"
+chmod 0700 "$D/etc/quarkopen"
 
 # LuCI
-cp -f files/luci/controller/$PKG.lua "$D/usr/lib/lua/luci/controller/$PKG.lua"
-cp -f files/luci/model/cbi/$PKG.lua   "$D/usr/lib/lua/luci/model/cbi/$PKG.lua"
-cp -f files/luci/view/$PKG/status.htm "$D/usr/lib/lua/luci/view/$PKG/status.htm"
-cp -f files/luci/acl.d/luci-app-$PKG.json "$D/usr/share/rpcd/acl.d/luci-app-$PKG.json"
+cp -f files/luci/controller/$APP.lua "$D/usr/lib/lua/luci/controller/$APP.lua"
+cp -f files/luci/model/cbi/$APP.lua   "$D/usr/lib/lua/luci/model/cbi/$APP.lua"
+cp -f files/luci/view/$APP/status.htm "$D/usr/lib/lua/luci/view/$APP/status.htm"
+cp -f files/luci/acl.d/luci-app-$APP.json "$D/usr/share/rpcd/acl.d/luci-app-$APP.json"
 
 chmod 0644 \
-	"$D/usr/lib/lua/luci/controller/$PKG.lua" \
-	"$D/usr/lib/lua/luci/model/cbi/$PKG.lua" \
-	"$D/usr/lib/lua/luci/view/$PKG/status.htm" \
-	"$D/usr/share/rpcd/acl.d/luci-app-$PKG.json"
+	"$D/usr/lib/lua/luci/controller/$APP.lua" \
+	"$D/usr/lib/lua/luci/model/cbi/$APP.lua" \
+	"$D/usr/lib/lua/luci/view/$APP/status.htm" \
+	"$D/usr/share/rpcd/acl.d/luci-app-$APP.json"
 
 # 记录文件清单，供卸载脚本使用
 ( cd "$D" && find . -type f | sed 's|^\.||' | sort ) > "$WORK/filelist"
@@ -97,13 +98,12 @@ cat > "$WORK/control/control" <<EOF
 Package: $PKG
 Version: $VERSION-$RELEASE
 Depends: libc, libcurl4, kmod-fuse
-Provides: luci-app-$PKG
-Source: https://github.com/LyricsGod/quarkmount
-SourceName: $PKG
+Source: https://github.com/LyricsGod/luci-app-quarkopen
+SourceName: $APP
 License: MIT
 Section: utils
 Priority: optional
-Maintainer: quarkmount
+Maintainer: quarkopen
 Architecture: $ARCH
 Installed-Size: $INSTALLED_SIZE
 Description: 夸克网盘直挂本地（自研 FUSE，不依赖 rclone/OpenList）
@@ -120,7 +120,7 @@ EOF
 
 # conffiles：升级时保留用户的配置和 token
 cat > "$WORK/control/conffiles" <<EOF
-/etc/config/$PKG
+/etc/config/$APP
 EOF
 
 # ---------------------------------------------------------------- 脚本
@@ -128,28 +128,65 @@ say "3/4 生成安装/卸载脚本"
 
 cat > "$WORK/control/preinst" <<'EOF'
 #!/bin/sh
-# 升级前先停服务并卸载旧挂载，避免文件被占用
+# 升级/改名迁移前：停止新旧服务并卸载挂载点
+[ -x /etc/init.d/quarkopen ] && /etc/init.d/quarkopen stop >/dev/null 2>&1
 [ -x /etc/init.d/quarkmount ] && /etc/init.d/quarkmount stop >/dev/null 2>&1
-MP=$(uci -q get quarkmount.quarkmount.mountpoint 2>/dev/null)
-[ -n "$MP" ] && umount "$MP" 2>/dev/null
+for c in quarkopen quarkmount; do
+    MP=$(uci -q get "$c.$c.mountpoint" 2>/dev/null)
+    [ -n "$MP" ] && umount "$MP" 2>/dev/null
+done
 exit 0
 EOF
 
 cat > "$WORK/control/postinst" <<'EOF'
 #!/bin/sh
-# 安装后：建缓存目录、清 LuCI 缓存、启用服务
-[ -f /etc/config/quarkmount ] || exit 0
+# 安装后：从旧 quarkmount 迁移配置/状态、清理旧文件、建缓存目录、清 LuCI 缓存、启用服务
+
+# ---- 旧项目 quarkmount -> quarkopen 迁移 ----
+# 注意：opkg 会先解包默认 conffile，postinst 运行时 /etc/config/quarkopen
+# 已经存在（内容为空凭据）。所以不能只看文件是否存在，要看新配置是否
+# 已有 refresh_token；没有而旧配置有，就把旧配置迁移过来。
+NEW_RT=$(uci -q get quarkopen.quarkopen.refresh_token 2>/dev/null)
+OLD_RT=$(uci -q get quarkmount.quarkmount.refresh_token 2>/dev/null)
+if [ -z "$NEW_RT" ] && [ -n "$OLD_RT" ]; then
+    cp -f /etc/config/quarkmount /etc/config/quarkopen
+    sed -i "s/^config quarkmount 'quarkmount'/config quarkopen 'quarkopen'/" /etc/config/quarkopen
+    sed -i "s#/var/log/quarkmount.log#/var/log/quarkopen.log#g; s#/etc/quarkmount/state.json#/etc/quarkopen/state.json#g" /etc/config/quarkopen
+    chmod 0600 /etc/config/quarkopen
+    echo "已从 quarkmount 迁移配置到 quarkopen"
+fi
+mkdir -p /etc/quarkopen 2>/dev/null
+chmod 0700 /etc/quarkopen 2>/dev/null
+if [ ! -f /etc/quarkopen/state.json ] && [ -f /etc/quarkmount/state.json ]; then
+    cp -f /etc/quarkmount/state.json /etc/quarkopen/state.json
+    chmod 0600 /etc/quarkopen/state.json
+fi
+
+# 移除旧项目文件，避免新旧两份 LuCI 菜单/服务并存
+for f in /usr/bin/quarkmount /etc/init.d/quarkmount \
+         /usr/lib/lua/luci/controller/quarkmount.lua \
+         /usr/lib/lua/luci/model/cbi/quarkmount.lua \
+         /usr/lib/lua/luci/view/quarkmount/status.htm \
+         /usr/share/rpcd/acl.d/luci-app-quarkmount.json; do
+    rm -f "$f" 2>/dev/null
+done
+rmdir /usr/lib/lua/luci/view/quarkmount 2>/dev/null
+rm -f /etc/rc.d/S*quarkmount /etc/rc.d/K*quarkmount 2>/dev/null
+[ -f /etc/config/quarkmount ] && mv -f /etc/config/quarkmount /etc/config/quarkmount.migrated.bak 2>/dev/null
+rm -f /etc/config/quarkmount-opkg 2>/dev/null
+
+[ -f /etc/config/quarkopen ] || exit 0
 
 # 缓存目录按配置创建（默认在大容量盘上）
-CACHE_DIR=$(uci -q get quarkmount.quarkmount.cache_dir 2>/dev/null)
+CACHE_DIR=$(uci -q get quarkopen.quarkopen.cache_dir 2>/dev/null)
 if [ -n "$CACHE_DIR" ]; then
 	mkdir -p "$CACHE_DIR" 2>/dev/null
 	chmod 0755 "$CACHE_DIR" 2>/dev/null
 fi
 
 # token 状态目录
-mkdir -p /etc/quarkmount 2>/dev/null
-chmod 0700 /etc/quarkmount 2>/dev/null
+mkdir -p /etc/quarkopen 2>/dev/null
+chmod 0700 /etc/quarkopen 2>/dev/null
 
 # LuCI 菜单缓存必须清掉，否则新页面不出现
 rm -f /tmp/luci-indexcache* 2>/dev/null
@@ -159,13 +196,13 @@ rm -rf /tmp/luci-modulecache 2>/dev/null
 /etc/init.d/rpcd reload >/dev/null 2>&1
 
 # 已配置凭据的话直接启用开机自启
-RT=$(uci -q get quarkmount.quarkmount.refresh_token 2>/dev/null)
+RT=$(uci -q get quarkopen.quarkopen.refresh_token 2>/dev/null)
 if [ -n "$RT" ]; then
-	/etc/init.d/quarkmount enable >/dev/null 2>&1
+	/etc/init.d/quarkopen enable >/dev/null 2>&1
 fi
 
 echo ""
-echo "quarkmount 已安装。"
+echo "quarkopen 已安装。"
 echo "  1) 打开 LuCI：网络存储 → 夸克网盘 → 配置"
 echo "  2) 填入 refresh_token / app_id / sign_key"
 echo "  3) 回「运行状态」点「校验凭据」，通过后点「挂载」"
@@ -176,9 +213,9 @@ EOF
 cat > "$WORK/control/prerm" <<'EOF'
 #!/bin/sh
 # 卸载前停止服务、卸载挂载点
-[ -x /etc/init.d/quarkmount ] && /etc/init.d/quarkmount stop >/dev/null 2>&1
-[ -x /etc/init.d/quarkmount ] && /etc/init.d/quarkmount disable >/dev/null 2>&1
-MP=$(uci -q get quarkmount.quarkmount.mountpoint 2>/dev/null)
+[ -x /etc/init.d/quarkopen ] && /etc/init.d/quarkopen stop >/dev/null 2>&1
+[ -x /etc/init.d/quarkopen ] && /etc/init.d/quarkopen disable >/dev/null 2>&1
+MP=$(uci -q get quarkopen.quarkopen.mountpoint 2>/dev/null)
 [ -n "$MP" ] && umount "$MP" 2>/dev/null
 exit 0
 EOF
@@ -188,9 +225,9 @@ cat > "$WORK/control/postrm" <<'EOF'
 # 卸载后清 LuCI 缓存
 rm -f /tmp/luci-indexcache* 2>/dev/null
 rm -rf /tmp/luci-modulecache 2>/dev/null
-# 注意：不删 /etc/config/quarkmount 和缓存目录，避免误删用户凭据与数据
-echo "配置文件 /etc/config/quarkmount 已保留；缓存目录未删除。"
-echo "如需彻底清理：rm -f /etc/config/quarkmount && rm -rf /etc/quarkmount"
+# 注意：不删 /etc/config/quarkopen 和缓存目录，避免误删用户凭据与数据
+echo "配置文件 /etc/config/quarkopen 已保留；缓存目录未删除。"
+echo "如需彻底清理：rm -f /etc/config/quarkopen && rm -rf /etc/quarkopen"
 exit 0
 EOF
 

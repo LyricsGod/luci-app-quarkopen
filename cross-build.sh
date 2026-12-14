@@ -79,9 +79,9 @@ make clean
 make CC="$CC" STRIP="${STRIP:-$TC_BIN/strip}"
 
 echo "=== 产物检查 ==="
-ls -lh quarkmount
+ls -lh quarkopen
 # ARCH=opkg 架构名（control 字段），ARCH_LABEL=文件名标识（带子类型）
 ARCH="$OPKGARCH" ARCH_LABEL="$ARCH" ./build-ipk.sh
 
 echo ""
-echo "完成: $(ls -1 "$ROOT"/dist/quarkmount_*.ipk | tail -1)"
+echo "完成: $(ls -1 "$ROOT"/dist/quarkopen_*.ipk | tail -1)"

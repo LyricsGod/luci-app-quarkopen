@@ -1,6 +1,6 @@
 # 测试用 UCI 配置：复制为 tests/test-config 后填入真实凭据
 # 注意：这个文件含长期凭据，别提交到公开仓库
-config quarkmount 'quarkmount'
+config quarkopen 'quarkopen'
 	option refresh_token 'YOUR_REFRESH_TOKEN'
 	option access_token ''
 	option app_id 'YOUR_APP_ID'

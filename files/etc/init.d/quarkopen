@@ -1,15 +1,15 @@
 #!/bin/sh /etc/rc.common
-# quarkmount - 夸克网盘 Open API 直挂 FUSE
+# quarkopen - 夸克网盘 Open API 直挂 FUSE
 # 服务控制脚本（procd 管理），供 LuCI 与命令行共用
 
 USE_PROCD=1
 START=95
 STOP=10
 
-PROG=/usr/bin/quarkmount
-CONF=quarkmount
+PROG=/usr/bin/quarkopen
+CONF=quarkopen
 CONF_FILE=/etc/config/$CONF
-PIDFILE=/var/run/quarkmount.pid
+PIDFILE=/var/run/quarkopen.pid
 DEFAULT_MOUNTPOINT=/mnt/quark
 
 # 读取 UCI 字符串，取不到就用默认值
@@ -24,7 +24,7 @@ cfg_get() {
 }
 
 mountpoint_path() {
-	cfg_get 'quarkmount.mountpoint' "$DEFAULT_MOUNTPOINT"
+	cfg_get 'quarkopen.mountpoint' "$DEFAULT_MOUNTPOINT"
 }
 
 is_mounted() {
@@ -38,7 +38,7 @@ ensure_fuse() {
 		modprobe fuse 2>/dev/null
 	fi
 	if [ ! -e /dev/fuse ]; then
-		logger -t quarkmount "内核缺少 fuse 模块，无法挂载（opkg install kmod-fuse）"
+		logger -t quarkopen "内核缺少 fuse 模块，无法挂载（opkg install kmod-fuse）"
 		return 1
 	fi
 	return 0
@@ -46,15 +46,15 @@ ensure_fuse() {
 
 start_service() {
 	local enabled mp
-	enabled="$(cfg_get 'quarkmount.enabled' '1')"
+	enabled="$(cfg_get 'quarkopen.enabled' '1')"
 	[ "$enabled" = "1" ] || {
-		logger -t quarkmount "未启用，跳过启动"
+		logger -t quarkopen "未启用，跳过启动"
 		return 0
 	}
 
 	mp="$(mountpoint_path)"
 	if is_mounted "$mp"; then
-		logger -t quarkmount "$mp 已挂载，先卸载旧实例"
+		logger -t quarkopen "$mp 已挂载，先卸载旧实例"
 		umount -l "$mp" 2>/dev/null
 		sleep 1
 	fi
@@ -62,7 +62,7 @@ start_service() {
 	ensure_fuse || return 1
 	mkdir -p "$mp"
 
-	procd_open_instance quarkmount
+	procd_open_instance quarkopen
 	procd_set_param command "$PROG" run
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
@@ -70,7 +70,7 @@ start_service() {
 	procd_set_param limits core="0"
 	procd_close_instance
 
-	logger -t quarkmount "启动，挂载点 $mp"
+	logger -t quarkopen "启动，挂载点 $mp"
 }
 
 stop_service() {
@@ -81,7 +81,7 @@ stop_service() {
 	fi
 	[ -f "$PIDFILE" ] && kill "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null
 	rm -f "$PIDFILE"
-	logger -t quarkmount "已停止"
+	logger -t quarkopen "已停止"
 }
 
 service_triggers() {

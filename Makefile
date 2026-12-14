@@ -1,4 +1,4 @@
-# quarkmount - 夸克网盘 Open API 直挂 FUSE（OpenWrt / iStoreOS）
+# quarkopen - 夸克网盘 Open API 直挂 FUSE（OpenWrt / iStoreOS）
 #
 # 依赖：内核 fuse 模块 + libcurl 运行时库（不需要 libcurl-dev / libfuse-dev）
 # 构建：make            交叉编译时改 CC / CFLAGS
@@ -7,7 +7,7 @@ CC       ?= gcc
 AR       ?= ar
 STRIP    ?= strip
 
-BIN      := quarkmount
+BIN      := quarkopen
 SRC      := src/hash.c src/json.c src/util.c src/http.c src/quark.c src/cache.c src/fs.c src/main.c
 OBJ      := $(SRC:.c=.o)
 

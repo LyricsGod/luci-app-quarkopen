@@ -1,5 +1,5 @@
 #!/bin/sh
-# run_tests.sh - quarkmount 测试入口
+# run_tests.sh - quarkopen 测试入口
 #
 # 分三档，可按需跑：
 #   1. 单元测试（离线，不需要凭据）   sh tests/run_tests.sh unit
@@ -15,7 +15,7 @@ ROOT=$(cd "$HERE/.." && pwd)
 cd "$ROOT"
 
 MODE="${1:-all}"
-BIN="./quarkmount"
+BIN="./quarkopen"
 FAIL=0
 
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
@@ -36,7 +36,7 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "unit" ]; then
 	fi
 
 	# 二进制基本可用性
-	if "$BIN" version | grep -q quarkmount; then ok "二进制可执行"; else bad "二进制无法运行"; fi
+	if "$BIN" version | grep -q quarkopen; then ok "二进制可执行"; else bad "二进制无法运行"; fi
 	if "$BIN" status >/dev/null 2>&1; then ok "status 子命令"; else bad "status 子命令"; fi
 fi
 

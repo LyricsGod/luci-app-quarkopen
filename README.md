@@ -1,10 +1,10 @@
-# quarkmount
+# luci-app-quarkopen
 
-夸克网盘直挂本地 —— 一个自研的 OpenWrt / iStoreOS 挂载程序。整套代码用 C 语言独立实现，
+夸克网盘直挂本地 —— 一个自研的 OpenWrt / iStoreOS 挂载程序，LuCI 管理界面包名为 `luci-app-quarkopen`，底层可执行程序名为 `quarkopen`。整套代码用 C 语言独立实现，
 单个可执行文件，直接读写 `/dev/fuse`，不链接任何第三方网盘挂载框架。
 
 ```
-夸克开放平台 API  ──►  quarkmount（单文件 C 程序，~120KB）  ──►  /mnt/quark（内核 FUSE 文件系统）
+夸克开放平台 API  ──►  quarkopen（单文件 C 程序，~120KB）  ──►  /mnt/quark（内核 FUSE 文件系统）
                            │
                            ├─ SHA256 请求签名（x-pan-token）
                            ├─ FUSE 协议直连 /dev/fuse（不链 libfuse）
@@ -78,10 +78,10 @@ Jellyfin 的访问模式很有特点：**目录扫描极频繁，视频数据基
 **按层级刷新**：只刷某个目录往下 N 层（默认 2 层 = 根目录 + 第一层子目录）。
 
 ```sh
-quarkmount refreshlayers          # 用配置里的默认层数（2 层），从根目录
-quarkmount refreshlayers 3        # 往下 3 层
-quarkmount refreshlayers 2 "/动漫"  # 从 /动漫 起刷 2 层
-quarkmount refreshlayers 0 "/电影"  # 0 = 不限层数，等同该目录下全量重建
+quarkopen refreshlayers          # 用配置里的默认层数（2 层），从根目录
+quarkopen refreshlayers 3        # 往下 3 层
+quarkopen refreshlayers 2 "/动漫"  # 从 /动漫 起刷 2 层
+quarkopen refreshlayers 0 "/电影"  # 0 = 不限层数，等同该目录下全量重建
 ```
 
 按层刷新是**增量对比**：只更新内容有变化的目录，不删除已有缓存。
@@ -97,7 +97,7 @@ list refresh_path '/剧集'        # 省层数则用 refresh_layers
 ```
 
 ```sh
-quarkmount refreshsaved          # 依次刷新上面保存的所有路径
+quarkopen refreshsaved          # 依次刷新上面保存的所有路径
 ```
 
 LuCI 状态页有对应的下拉框（选层数 + 选路径）和「一键刷新全部保存路径」按钮，
@@ -139,8 +139,8 @@ make CC=aarch64-openwrt-linux-musl-gcc
 从本仓库 Releases 下载对应架构的 `.ipk`，或自己打包：
 
 ```sh
-./build-ipk.sh                       # 产出 dist/quarkmount_<版本>_<架构>.ipk
-opkg install dist/quarkmount_1.1.0-1_x86_64.ipk
+./build-ipk.sh                       # 产出 dist/luci-app-quarkopen_<版本>_<架构>.ipk
+opkg install dist/luci-app-quarkopen_1.1.0-1_x86_64.ipk
 ```
 
 打包脚本会读取本机架构。交叉编译环境可指定：
@@ -152,13 +152,13 @@ ARCH=aarch64_cortex-a53 ./build-ipk.sh
 卸载时**配置和缓存都会保留**，不会误删凭据和已缓存的视频：
 
 ```sh
-opkg remove quarkmount
+opkg remove luci-app-quarkopen
 ```
 
 ### 方式二：直接跑脚本
 
 ```sh
-make                 # 产出 ./quarkmount
+make                 # 产出 ./quarkopen
 ./install.sh         # 装到 /usr/bin + LuCI + init.d
 ```
 
@@ -171,19 +171,19 @@ make                 # 产出 ./quarkmount
 命令行等价操作：
 
 ```sh
-quarkmount check                 # 校验凭据，打印 user_id
-quarkmount ls /                  # 不进 FUSE，直接列网盘目录
-quarkmount ls "/动漫/成龙历险记"
-quarkmount run                   # 前台挂载（调试看日志）
-quarkmount daemon                # 后台挂载
-quarkmount status                # 查看状态
-quarkmount stop                  # 卸载
-quarkmount get /动漫/x.mp4 ./x.mp4   # 直接下载单个文件
-quarkmount cacheinfo             # 查看缓存占用与配置
-quarkmount cacherefresh          # 手动全量刷新目录缓存
-quarkmount cachepurge            # 清空全部缓存
-quarkmount refreshlayers [层数] [路径]   # 按层刷新（默认 2 层）
-quarkmount refreshsaved          # 刷新配置里保存的所有路径
+quarkopen check                 # 校验凭据，打印 user_id
+quarkopen ls /                  # 不进 FUSE，直接列网盘目录
+quarkopen ls "/动漫/成龙历险记"
+quarkopen run                   # 前台挂载（调试看日志）
+quarkopen daemon                # 后台挂载
+quarkopen status                # 查看状态
+quarkopen stop                  # 卸载
+quarkopen get /动漫/x.mp4 ./x.mp4   # 直接下载单个文件
+quarkopen cacheinfo             # 查看缓存占用与配置
+quarkopen cacherefresh          # 手动全量刷新目录缓存
+quarkopen cachepurge            # 清空全部缓存
+quarkopen refreshlayers [层数] [路径]   # 按层刷新（默认 2 层）
+quarkopen refreshsaved          # 刷新配置里保存的所有路径
 ```
 
 ## 凭据怎么来
@@ -191,13 +191,13 @@ quarkmount refreshsaved          # 刷新配置里保存的所有路径
 `refresh_token` / `app_id` / `sign_key` 来自夸克开放平台的应用授权。
 夸克官方没有开放 `refresh` 接口，所以 `access_token` 过期后需要一个中转服务来换
 （配置项 `online_api_url`，默认 `https://api.oplist.org/quarkyun/renewapi`，与 OpenList 社区用的是同一个中转服务）。
-换回来的新 token 会自动写进 `/etc/quarkmount/state.json`（权限 0600）。
+换回来的新 token 会自动写进 `/etc/quarkopen/state.json`（权限 0600）。
 
 不想用第三方中转，就把 `use_online_api` 关掉，然后自己定期更新 `access_token`。
 
 ## 配置项
 
-配置文件 `/etc/config/quarkmount`（UCI），也能用 `QM_*` 环境变量覆盖，方便调试。
+配置文件 `/etc/config/quarkopen`（UCI），也能用 `QM_*` 环境变量覆盖，方便调试。
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
@@ -225,7 +225,7 @@ quarkmount refreshsaved          # 刷新配置里保存的所有路径
 | `prefetch_blocks` | `2` | 顺序预读后续块数，0=关闭 |
 | `refresh_layers` | `2` | 「按层刷新」默认层数，0=不限 |
 | `refresh_path` | — | 保存的刷新路径（UCI list），格式 `<路径> [层数]` |
-| `log_file` | `/var/log/quarkmount.log` | `/var` 是内存盘，要留存请改到 `/mnt` 下 |
+| `log_file` | `/var/log/quarkopen.log` | `/var` 是内存盘，要留存请改到 `/mnt` 下 |
 | `log_level` | `info` | `error` / `warn` / `info` / `debug` |
 
 ## 实现要点
@@ -276,12 +276,12 @@ src/
   fs.c/h          FUSE 文件系统：节点表、句柄、线程池、预读、各 opcode 处理
   main.c          命令行入口：run/daemon/stop/status/check/ls/get
 files/
-  etc/config/quarkmount            默认配置
-  etc/init.d/quarkmount            procd 服务脚本
-  luci/controller/quarkmount.lua   菜单与动作
-  luci/model/cbi/quarkmount.lua    配置页
-  luci/view/quarkmount/status.htm  状态页
-  luci/acl.d/                      LuCI 权限
+  etc/config/quarkopen            默认配置
+  etc/init.d/quarkopen            procd 服务脚本
+  luci/controller/quarkopen.lua   菜单与动作
+  luci/model/cbi/quarkopen.lua    配置页
+  luci/view/quarkopen/status.htm  状态页
+  luci/acl.d/luci-app-quarkopen.json  LuCI 权限
 build-ipk.sh     打包成 opkg 安装包
 .github/workflows/build.yml   多架构自动编译
 tests/
@@ -306,12 +306,14 @@ GitHub Actions 在 push / tag / 手动触发时为以下 OpenWrt 常见架构交
 交叉编译工具链来自 OpenWrt 官方 24.10 SDK（自带 musl 工具链），
 产出的二进制与 OpenWrt ABI 完全一致；SDK 按架构缓存在 `.toolchains`。
 
+**安装包名为 `luci-app-quarkopen`，二进制为 `/usr/bin/quarkopen`。**
+
 **`.ipk` 可直接用 opkg 安装**：`Architecture` 字段写的是 opkg 识别的架构名
 （如 `aarch64`、`arm`、`mips`、`mipsel`），与设备 `opkg print-architecture`
 输出精确匹配，不会出现 "incompatible architecture"。安装示例：
 
 ```sh
-opkg install quarkmount_1.1.0-1_aarch64_cortex-a53.ipk
+opkg install luci-app-quarkopen_1.1.0-1_aarch64_cortex-a53.ipk
 ```
 
 同一架构名可能覆盖多个子型号（如所有 aarch64 设备共用一个包），
@@ -332,18 +334,20 @@ OPEN / READ / WRITE / CREATE / MKDIR / RENAME / UNLINK / RMDIR / STATFS / FORGET
 ## 卸载
 
 ```sh
-opkg remove quarkmount        # opkg 安装的
+opkg remove luci-app-quarkopen   # opkg 安装的
 ./install.sh uninstall        # 脚本安装的
 ```
 
-两种方式都只删程序与 LuCI 文件，保留 `/etc/config/quarkmount` 和缓存目录。
+两种方式都只删程序与 LuCI 文件，保留 `/etc/config/quarkopen` 和缓存目录。
+
+> 从旧名称 `quarkmount` 升级：安装新包时会自动迁移 `/etc/config/quarkmount` 与 `/etc/quarkmount/state.json` 到新路径，并移除旧版二进制、init 脚本和 LuCI 文件，避免新旧两份并存。
 
 ## 打包说明
 
 `build-ipk.sh` 生成的 `.ipk` 是 **gzip 压缩的 tar**，不是传统的 ar 归档：
 
 ```
-quarkmount_1.1.0-1_x86_64.ipk  (gzip)
+luci-app-quarkopen_1.1.0-1_x86_64.ipk  (gzip)
 ├── ./debian-binary            内容 "2.0\n"
 ├── ./data.tar.gz              文件树
 └── ./control.tar.gz           元信息 + preinst/postinst/prerm/postrm

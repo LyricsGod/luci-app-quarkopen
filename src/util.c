@@ -532,11 +532,11 @@ static void collect_refresh_path(const char *value, void *user)
 
 int qm_config_load_uci(qm_config *c, const char *path)
 {
-    const char *sec = "quarkmount";
+    const char *sec = "quarkopen";
     char *v;
 
     if (!path)
-        path = "/etc/config/quarkmount";
+        path = "/etc/config/quarkopen";
 
     v = uci_get(path, sec, "refresh_token");     copy_opt(c->refresh_token, sizeof(c->refresh_token), v);
     v = uci_get(path, sec, "access_token");      copy_opt(c->access_token, sizeof(c->access_token), v);
