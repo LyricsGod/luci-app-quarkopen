@@ -178,6 +178,48 @@ static void cache_invalidate(const char *fid)
     pthread_mutex_unlock(&g_cache_lock);
 }
 
+/* 公开的失效接口：写操作完成后清除父目录的内存缓存 */
+void quark_cache_invalidate(const char *parent_fid)
+{
+    cache_invalidate(parent_fid && *parent_fid ? parent_fid : "0");
+}
+
+/* 写入成功后乐观更新内存目录缓存：父目录缓存存在时，直接按名字插入/替换
+ * 条目，不必再回查整个列表；父目录没有缓存时什么都不做（下次访问会拉取）。
+ * 避免用不完整的列表覆盖缓存。 */
+void quark_cache_upsert(const char *parent_fid, const qfile *f)
+{
+    cache_ent *e;
+    int i, found = 0;
+
+    if (!f || !f->name[0])
+        return;
+    if (!parent_fid || !*parent_fid)
+        parent_fid = "0";
+
+    pthread_mutex_lock(&g_cache_lock);
+    e = cache_find_locked(parent_fid);
+    if (e) {
+        for (i = 0; i < e->list.count; i++) {
+            if (strcmp(e->list.items[i].name, f->name) == 0) {
+                char *old_thumb = e->list.items[i].thumb;
+                e->list.items[i] = *f;
+                e->list.items[i].thumb = old_thumb;
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            qfile *dst = qfile_list_push(&e->list);
+            if (dst) {
+                *dst = *f;
+                dst->thumb = NULL;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_cache_lock);
+}
+
 /* ------------------------------------------------------------ 生命周期 */
 qquark *quark_new(void)
 {
@@ -857,10 +899,17 @@ static int simple_post(qquark *q, const char *path, const char *body,
     return 0;
 }
 
-int quark_mkdir(qquark *q, const char *parent_fid, const char *name, char *err, size_t errcap)
+int quark_mkdir(qquark *q, const char *parent_fid, const char *name,
+                char *out_fid, size_t fidcap, char *err, size_t errcap)
 {
     jsb b;
+    char *resp_body = NULL;
+    char jerr[128];
+    jval *jv;
     int rc;
+
+    if (out_fid && fidcap)
+        out_fid[0] = '\0';
     jsb_init(&b);
     jsb_obj_open(&b);
     jsb_key(&b, "dir_path");
@@ -868,9 +917,24 @@ int quark_mkdir(qquark *q, const char *parent_fid, const char *name, char *err, 
     jsb_key(&b, "pdir_fid");
     jsb_str(&b, parent_fid);
     jsb_obj_close(&b);
-    rc = simple_post(q, "/open/v1/dir", jsb_cstr(&b), err, errcap, parent_fid);
+    rc = quark_request(q, "POST", "/open/v1/dir", jsb_cstr(&b), &resp_body, err, errcap);
     jsb_free(&b);
-    return rc;
+    if (rc != 0)
+        return -1;
+
+    /* 创建目录的响应里带新目录的 fid（data.fid），直接拿来用；
+     * 没有就留空，由调用方决定是否回查。 */
+    if (resp_body) {
+        jv = json_parse(resp_body, strlen(resp_body), jerr, sizeof(jerr));
+        if (jv) {
+            const char *fid = json_str(json_get(json_get(jv, "data"), "fid"));
+            if (out_fid && fidcap && *fid)
+                snprintf(out_fid, fidcap, "%s", fid);
+            json_free(jv);
+        }
+        free(resp_body);
+    }
+    return 0;
 }
 
 int quark_rename(qquark *q, const char *fid, const char *new_name, char *err, size_t errcap)
@@ -1001,7 +1065,7 @@ static char *extract_etag(const char *headers)
 }
 
 int quark_upload(qquark *q, const char *local_path, const char *parent_fid,
-                 const char *name, char *err, size_t errcap)
+                 const char *name, char *out_fid, size_t fidcap, char *err, size_t errcap)
 {
     FILE *fp;
     int64_t size;
@@ -1021,6 +1085,7 @@ int quark_upload(qquark *q, const char *local_path, const char *parent_fid,
     int64_t part_size;
     int64_t fid_ok;
     const char *task_id;
+    const char *pre_fid = "";
     int i, nparts;
     struct part {
         int number;
@@ -1032,6 +1097,8 @@ int quark_upload(qquark *q, const char *local_path, const char *parent_fid,
     char xoss_sha[64] = "";
 
     (void)fid_ok;
+    if (out_fid && fidcap)
+        out_fid[0] = '\0';
 
     fp = fopen(local_path, "rb");
     if (!fp) {
@@ -1163,11 +1230,14 @@ int quark_upload(qquark *q, const char *local_path, const char *parent_fid,
     }
     data = json_get(jv, "data");
     if (json_bool(json_get(data, "finish"), 0)) {
+        const char *fid = json_str(json_get(data, "fid"));
+        if (out_fid && fidcap)
+            snprintf(out_fid, fidcap, "%s", fid);
         LOGI("秒传成功: %s", name);
         json_free(jv);
-        cache_invalidate(parent_fid);
         return 0;
     }
+    pre_fid = json_str(json_get(data, "fid"));
     task_id = json_str(json_get(data, "task_id"));
     part_size = (int64_t)json_num(json_get(data, "part_size"), 4 * 1024 * 1024);
     if (part_size <= 0)
@@ -1365,6 +1435,15 @@ int quark_upload(qquark *q, const char *local_path, const char *parent_fid,
                 json_free(fj);
                 goto upload_fail;
             }
+            {
+                const char *fid = json_str(json_get(json_get(fj, "data"), "fid"));
+                if (out_fid && fidcap) {
+                    if (*fid)
+                        snprintf(out_fid, fidcap, "%s", fid);
+                    else if (*pre_fid)
+                        snprintf(out_fid, fidcap, "%s", pre_fid);
+                }
+            }
             json_free(fj);
         }
         for (i = 0; i < nparts; i++)
@@ -1373,7 +1452,6 @@ int quark_upload(qquark *q, const char *local_path, const char *parent_fid,
         for (i = 0; i < nparts; i++) { free(parts[i].url); free(parts[i].signature); }
         free(parts);
         json_free(jv);
-        cache_invalidate(parent_fid);
         LOGI("上传完成: %s (%lld bytes)", name, (long long)size);
         return 0;
 

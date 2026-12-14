@@ -52,6 +52,12 @@ static struct {
     int64_t last_full_refresh;   /* ms */
 } C;
 
+/* 目录缓存文件的读写锁：FUSE 线程池并发访问，且 upsert 需要读-改-写原子 */
+static pthread_mutex_t g_dir_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int dir_get_nolock(const char *fid, qfile_list *list);
+static void dir_put_nolock(const char *fid, const qfile_list *list);
+
 /* ------------------------------------------------------------ 工具 */
 static void hexmd5(const char *s, char out[33])
 {
@@ -244,6 +250,15 @@ static void dir_cache_path(const char *fid, char *out, size_t cap)
 
 int cache_dir_get(const char *fid, qfile_list *list)
 {
+    int rc;
+    pthread_mutex_lock(&g_dir_lock);
+    rc = dir_get_nolock(fid, list);
+    pthread_mutex_unlock(&g_dir_lock);
+    return rc;
+}
+
+static int dir_get_nolock(const char *fid, qfile_list *list)
+{
     char path[512];
     FILE *fp;
     dir_file_hdr hdr;
@@ -328,6 +343,66 @@ int cache_dir_get(const char *fid, qfile_list *list)
 
 void cache_dir_put(const char *fid, const qfile_list *list)
 {
+    pthread_mutex_lock(&g_dir_lock);
+    dir_put_nolock(fid, list);
+    pthread_mutex_unlock(&g_dir_lock);
+}
+
+/* 单个条目写入目录缓存：读出现有列表，按名字替换或追加，再原子写回。
+ * 目录缓存不存在时不创建——此时没有完整列表，写进去会覆盖真实内容。
+ * 这是 mkdir / 上传成功后"乐观更新"用的，服务端会返回新条目的 fid，
+ * 不必再回查列表（回查在服务端有延迟时既慢又容易触发限流）。 */
+int cache_dir_upsert(const char *fid, const qfile *f)
+{
+    qfile_list l;
+    int i, found = 0, rc = -1;
+
+    if (!C.enabled || !C.persist_dir || !f || !f->name[0])
+        return -1;
+    if (!fid)
+        fid = "0";
+
+    pthread_mutex_lock(&g_dir_lock);
+    memset(&l, 0, sizeof(l));
+    if (dir_get_nolock(fid, &l) == 0) {
+        for (i = 0; i < l.count; i++) {
+            if (strcmp(l.items[i].name, f->name) == 0) {
+                char *old_thumb = l.items[i].thumb;
+                l.items[i] = *f;
+                l.items[i].thumb = old_thumb; /* 保留旧缩略图指针，避免复制归属问题 */
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            if (l.count == l.cap) {
+                int ncap = l.cap ? l.cap * 2 : 32;
+                qfile *ni = (qfile *)realloc(l.items, sizeof(qfile) * (size_t)ncap);
+                if (ni) {
+                    l.items = ni;
+                    l.cap = ncap;
+                }
+            }
+            if (l.count < l.cap) {
+                memset(&l.items[l.count], 0, sizeof(qfile));
+                l.items[l.count] = *f;
+                l.items[l.count].thumb = NULL;
+                l.count++;
+                found = 1;
+            }
+        }
+        if (found) {
+            dir_put_nolock(fid, &l);
+            rc = 0;
+        }
+        qfile_list_free(&l);
+    }
+    pthread_mutex_unlock(&g_dir_lock);
+    return rc;
+}
+
+static void dir_put_nolock(const char *fid, const qfile_list *list)
+{
     char path[512];
     char tmp[600];
     FILE *fp;
@@ -396,14 +471,18 @@ void cache_dir_invalidate(const char *fid)
         return;
     }
     dir_cache_path(fid, path, sizeof(path));
+    pthread_mutex_lock(&g_dir_lock);
     unlink(path);
+    pthread_mutex_unlock(&g_dir_lock);
 }
 
 void cache_dir_invalidate_all(void)
 {
     if (!C.enabled)
         return;
+    pthread_mutex_lock(&g_dir_lock);
     rm_rf_contents(C.dirs);
+    pthread_mutex_unlock(&g_dir_lock);
     LOGI("目录缓存已全部清空");
 }
 

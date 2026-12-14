@@ -74,16 +74,20 @@ int quark_download_link(qquark *q, const char *fid, qlink *link, char *err, size
 void quark_link_free(qlink *l);
 
 /* ------------------------------------------------------- 写操作 */
-int quark_mkdir(qquark *q, const char *parent_fid, const char *name, char *err, size_t errcap);
+int quark_mkdir(qquark *q, const char *parent_fid, const char *name,
+                char *out_fid, size_t fidcap, char *err, size_t errcap);
 int quark_rename(qquark *q, const char *fid, const char *new_name, char *err, size_t errcap);
 int quark_move(qquark *q, const char *fid, const char *dst_parent_fid, char *err, size_t errcap);
 int quark_delete(qquark *q, const char *fid, char *err, size_t errcap);
 /* 上传本地文件到 parent_fid；成功 0 */
 int quark_upload(qquark *q, const char *local_path, const char *parent_fid,
-                 const char *name, char *err, size_t errcap);
+                 const char *name, char *out_fid, size_t fidcap, char *err, size_t errcap);
 
 /* 会话缓存失效（目录列表变更后调用） */
 void quark_cache_flush(qquark *q);
+/* 写操作成功后乐观更新内存目录缓存（父目录缓存存在时才更新） */
+void quark_cache_upsert(const char *parent_fid, const qfile *f);
+void quark_cache_invalidate(const char *parent_fid);
 /* 配置目录缓存：ttl 秒（0=不缓存）、limit 条数 */
 void quark_cache_config(int ttl_sec, int limit);
 

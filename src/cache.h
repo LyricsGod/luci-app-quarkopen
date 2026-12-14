@@ -39,6 +39,11 @@ int cache_dir_get(const char *fid, qfile_list *list);
 /* 写目录缓存（dir_cache_persist 关闭时只更新内存计数） */
 void cache_dir_put(const char *fid, const qfile_list *list);
 
+/* 把单个条目插入/更新到某个目录的磁盘缓存（写穿）。
+ * 目录缓存不存在时不创建（避免用不完整列表覆盖真实目录内容）。
+ * 返回 0 表示已更新，-1 表示未命中缓存或未启用。 */
+int cache_dir_upsert(const char *fid, const qfile *f);
+
 /* 让某个目录缓存失效；fid 为 NULL 时全部失效 */
 void cache_dir_invalidate(const char *fid);
 

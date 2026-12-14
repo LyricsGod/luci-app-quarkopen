@@ -773,29 +773,48 @@ static int upload_temp(fh_ent *f, const char *parent_fid, const char *name,
                        char *out_fid, size_t fidcap, int64_t *out_size)
 {
     char err[512];
+    char newfid[QF_FID_MAX] = "";
     int rc;
-    qfile found;
 
     pthread_mutex_lock(&g_write_lock);
     rc = quark_upload(g_fs.q, f->tmp_path, parent_fid && *parent_fid ? parent_fid : "0",
-                      name, err, sizeof(err));
+                      name, newfid, sizeof(newfid), err, sizeof(err));
     pthread_mutex_unlock(&g_write_lock);
     if (rc != 0) {
         LOGE("上传 %s 失败: %s", name, err);
         return -1;
     }
 
-    /* 上传接口不保证返回 fid，统一回查一次拿真实 fid */
-    memset(&found, 0, sizeof(found));
-    if (quark_find_retry(g_fs.q, parent_fid && *parent_fid ? parent_fid : "0", name,
-                         &found, err, sizeof(err)) > 0) {
-        if (out_fid && fidcap)
-            snprintf(out_fid, fidcap, "%s", found.fid);
-        if (out_size)
-            *out_size = found.size;
-        qfile_free(&found);
-    } else {
-        LOGW("上传成功但查不到 %s 的 fid，回读可能失败: %s", name, err);
+    if (out_fid && fidcap)
+        snprintf(out_fid, fidcap, "%s", newfid);
+    if (out_size) {
+        struct stat st;
+        *out_size = 0;
+        if (stat(f->tmp_path, &st) == 0)
+            *out_size = (int64_t)st.st_size;
+    }
+
+    /* 乐观更新父目录缓存：服务端已返回 fid，不必再回查列表。
+     * 响应没带 fid 时退回失效缓存，让下次列目录重新拉取。 */
+    if (!newfid[0]) {
+        const char *pfid = parent_fid && *parent_fid ? parent_fid : "0";
+        cache_dir_invalidate(pfid);
+        quark_cache_invalidate(pfid);
+        return 0;
+    }
+    if (newfid[0]) {
+        qfile nf;
+        memset(&nf, 0, sizeof(nf));
+        snprintf(nf.fid, sizeof(nf.fid), "%s", newfid);
+        snprintf(nf.parent_fid, sizeof(nf.parent_fid), "%s",
+                 parent_fid && *parent_fid ? parent_fid : "0");
+        snprintf(nf.name, sizeof(nf.name), "%s", name);
+        nf.is_dir = 0;
+        nf.size = out_size ? *out_size : 0;
+        nf.updated_at = now_ms();
+        nf.created_at = nf.updated_at;
+        quark_cache_upsert(parent_fid && *parent_fid ? parent_fid : "0", &nf);
+        cache_dir_upsert(parent_fid && *parent_fid ? parent_fid : "0", &nf);
     }
     return 0;
 }
@@ -870,9 +889,6 @@ static void op_lookup(const struct fuse_in_header *ih, const char *in, size_t in
     /* 先走普通查找（命中缓存最快）；未命中再带重试用几次，
      * 因为刚 mkdir / 刚上传完，服务端列表会有几秒延迟 */
     found = quark_find(g_fs.q, parent->fid[0] ? parent->fid : "0", name, &f, err, sizeof(err));
-    if (found == 0)
-        found = quark_find_retry(g_fs.q, parent->fid[0] ? parent->fid : "0", name, &f,
-                                 err, sizeof(err));
     if (found < 0) {
         LOGW("lookup %s 出错: %s", path, err);
         reply_err(ih->unique, EIO);
@@ -1172,12 +1188,6 @@ static void op_release(const struct fuse_in_header *ih, const char *in)
                                         fn->size = newsize;
                                     fn->mtime_ms = now_ms();
                                 }
-                                cache_dir_invalidate(pf.fid);
-                                /* 让父目录缓存失效，下一次 READDIR 能看到新文件 */
-                                {
-                                    node *pn = node_find(fn ? fn->id : 0);
-                                    (void)pn;
-                                }
                             }
                             qfile_free(&pf);
                         } else {
@@ -1300,18 +1310,31 @@ static void op_mkdir(const struct fuse_in_header *ih, const char *in, size_t inl
         memcpy(nm, name, namelen);
         nm[namelen] = '\0';
         child_path(parent, nm, path, sizeof(path));
-        if (quark_mkdir(g_fs.q, parent->fid[0] ? parent->fid : "0", nm, err, sizeof(err)) != 0) {
+        char newfid[QF_FID_MAX] = "";
+        const char *pfid = parent->fid[0] ? parent->fid : "0";
+        if (quark_mkdir(g_fs.q, pfid, nm, newfid, sizeof(newfid), err, sizeof(err)) != 0) {
             LOGE("mkdir %s 失败: %s", path, err);
             reply_err(ih->unique, EIO);
             return;
         }
-        cache_dir_invalidate(parent->fid[0] ? parent->fid : "0");
         memset(&f, 0, sizeof(f));
-        if (quark_find_retry(g_fs.q, parent->fid[0] ? parent->fid : "0", nm, &f,
-                             err, sizeof(err)) <= 0) {
-            LOGE("mkdir 成功但查不到 %s: %s", path, err);
-            reply_err(ih->unique, EIO);
-            return;
+        snprintf(f.fid, sizeof(f.fid), "%s", newfid);
+        snprintf(f.parent_fid, sizeof(f.parent_fid), "%s", pfid);
+        snprintf(f.name, sizeof(f.name), "%s", nm);
+        f.is_dir = 1;
+        f.updated_at = f.created_at = now_ms();
+        if (newfid[0]) {
+            /* 服务端返回了 fid：直接写入父目录缓存，不再回查列表 */
+            quark_cache_upsert(pfid, &f);
+            cache_dir_upsert(pfid, &f);
+        } else {
+            /* 响应没带 fid 时才回查（兼容旧行为） */
+            cache_dir_invalidate(pfid);
+            if (quark_find_retry(g_fs.q, pfid, nm, &f, err, sizeof(err)) <= 0) {
+                LOGE("mkdir 成功但查不到 %s: %s", path, err);
+                reply_err(ih->unique, EIO);
+                return;
+            }
         }
     }
     {
