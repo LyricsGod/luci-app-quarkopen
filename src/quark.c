@@ -10,6 +10,7 @@
  *   query: req_id, access_token
  */
 #include "quark.h"
+#include "cache.h"
 #include "hash.h"
 #include "http.h"
 #include "json.h"
@@ -688,13 +689,19 @@ int quark_list(qquark *q, const char *parent_fid, qfile_list *list, char *err, s
 }
 
 /* ------------------------------------------------------------ 查找 / 解析 */
+/* 目录缓存三级读取：内存 → 磁盘 → API。
+ *
+ * 之前 READDIR 只读磁盘 .idx、LOOKUP 只读内存，两套缓存割裂：
+ * 扫描时 READDIR 命中磁盘但仍要读文件解析，LOOKUP 又要单独打 API。
+ * 现在统一走这里：内存 miss 时先查磁盘缓存，命中就回填内存，
+ * 两级都 miss 才打 API。大内存机器把 dir_cache_size 调大后，
+ * 绝大多数目录访问都直接在内存命中，无需任何磁盘 I/O 或 API 调用。 */
 static int list_cached(qquark *q, const char *fid, qfile_list *out, char *err, size_t errcap)
 {
     int hit = 0;
     int i;
 
-    /* 在锁内把数据拷出来：解锁后 cache_ent 可能被其它线程 flush 掉，
-     * 持有指针再读就是 use-after-free。 */
+    /* 第一级：内存缓存 */
     pthread_mutex_lock(&g_cache_lock);
     {
         cache_ent *e = cache_find_locked(fid);
@@ -711,14 +718,88 @@ static int list_cached(qquark *q, const char *fid, qfile_list *out, char *err, s
         }
     }
     pthread_mutex_unlock(&g_cache_lock);
-
     if (hit)
         return 0;
 
+    /* 第二级：磁盘目录缓存（.idx）。命中后回填内存，后续访问零磁盘 I/O。 */
+    if (cache_dir_get(fid, out) == 0 && out->count > 0) {
+        cache_put(fid, out);   /* 回填内存 */
+        return 0;
+    }
+    /* cache_dir_get 失败时可能已部分填充，清掉再走 API */
+    qfile_list_free(out);
+    memset(out, 0, sizeof(*out));
+
+    /* 第三级：打 API */
     if (quark_list(q, fid, out, err, errcap) != 0)
         return -1;
-    cache_put(fid, out);
+    cache_put(fid, out);       /* 内存 */
+    cache_dir_put(fid, out);   /* 磁盘：落盘供重启后使用 */
     return 0;
+}
+
+int quark_list_dir(qquark *q, const char *parent_fid, qfile_list *list, char *err, size_t errcap)
+{
+    return list_cached(q, parent_fid && *parent_fid ? parent_fid : "0", list, err, errcap);
+}
+
+/* 启动预热：把磁盘上已缓存的目录树加载进内存，让首次访问就是内存命中。
+ * 只从磁盘缓存读，绝不打 API——缓存里没有的目录就跳过该分支。
+ * 这样大内存机器重启后也能立刻享受内存级速度，无需等访问逐个回填。 */
+int quark_prewarm_cache(void)
+{
+    typedef struct { char fid[QF_FID_MAX]; } qjob;
+    qjob *q = NULL;
+    int cap = 256, head = 0, tail = 0, n = 0;
+    int loaded = 0;
+    qfile_list l;
+
+    q = (qjob *)calloc((size_t)cap, sizeof(qjob));
+    if (!q)
+        return 0;
+    snprintf(q[tail++].fid, sizeof(q[0].fid), "0");
+    n = 1;
+
+    while (head < tail) {
+        char fid[QF_FID_MAX];
+        int i;
+        snprintf(fid, sizeof(fid), "%s", q[head++].fid);
+
+        memset(&l, 0, sizeof(l));
+        /* 内存已有就跳过；否则从磁盘读并回填内存 */
+        pthread_mutex_lock(&g_cache_lock);
+        i = (cache_find_locked(fid) != NULL);
+        pthread_mutex_unlock(&g_cache_lock);
+        if (i)
+            continue;
+
+        if (cache_dir_get(fid, &l) != 0 || l.count == 0) {
+            qfile_list_free(&l);
+            continue;
+        }
+        cache_put(fid, &l);   /* 回填内存 */
+        loaded++;
+
+        /* 子目录入队 */
+        for (i = 0; i < l.count; i++) {
+            if (!l.items[i].is_dir || !l.items[i].fid[0])
+                continue;
+            if (tail >= cap) {
+                qjob *nq = (qjob *)realloc(q, sizeof(qjob) * (size_t)(cap * 2));
+                if (!nq)
+                    break;
+                q = nq;
+                cap *= 2;
+            }
+            snprintf(q[tail].fid, sizeof(q[0].fid), "%s", l.items[i].fid);
+            tail++;
+            n++;
+        }
+        qfile_list_free(&l);
+    }
+    free(q);
+    LOGI("目录缓存预热完成：从磁盘加载 %d 个目录到内存", loaded);
+    return loaded;
 }
 
 int quark_find(qquark *q, const char *parent_fid, const char *name, qfile *out,

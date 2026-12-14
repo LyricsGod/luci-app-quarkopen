@@ -93,14 +93,23 @@ s.anonymous = false
 
 -- ---------------------------------------------------------------- 目录缓存
 o = s:option(Flag, "dir_cache_persist", translate("启用目录缓存"),
-	translate("把目录列表缓存到下面的「缓存目录」。重启路由器后依然有效，" ..
-		"是减少网盘请求最有效的一项。"))
+	translate("目录列表同时存两份：内存 + 磁盘（缓存目录）。访问时内存优先，" ..
+		"内存没有再从磁盘读并回填内存，两级都没有才请求网盘。" ..
+		"重启后磁盘缓存会自动预热回内存。"))
 o.default = "1"
 o.rmempty = false
 
+o = s:option(Value, "dir_cache_size", translate("内存缓存目录数"),
+	translate("内存中最多保留多少个目录列表，按最久未使用淘汰。" ..
+		"大内存机器建议调大（如 4096 或更大），目录访问全部内存命中，无需读盘。" ..
+		"默认 4096。"))
+o.default = "4096"
+o.datatype = "uinteger"
+o:depends("dir_cache_persist", "1")
+
 o = s:option(Value, "dir_cache_ttl_hours", translate("有效期（小时）"),
-	translate("超过这个时间自动全量刷新目录缓存，避免看到过期文件列表。" ..
-		"填 0 表示永不过期（只能手动刷新）。"))
+	translate("内存与磁盘目录缓存共用的有效期。超过这个时间自动刷新，" ..
+		"避免看到过期文件列表。填 0 表示永不过期（只能手动刷新）。"))
 o.default = "72"
 o.datatype = "uinteger"
 o:depends("dir_cache_persist", "1")
@@ -112,9 +121,10 @@ o.default = "0"
 o.datatype = "uinteger"
 o:depends("dir_cache_persist", "1")
 
-o = s:option(Value, "cache_ttl", translate("内存缓存（秒）"),
-	translate("进程内的短期缓存，只用于加速同一目录的重复查找（LOOKUP）。" ..
-		"和上面的磁盘目录缓存是两回事，一般保持默认即可。填 0 关闭。"))
+o = s:option(Value, "cache_ttl", translate("查找缓存（秒）"),
+	translate("进程内 LOOKUP 的极短期缓存。" ..
+		"内存目录缓存的有效期跟随上面的「有效期（小时）」，" ..
+		"这里只在该有效期设为 0 时作为兜底。一般保持默认即可。"))
 o.default = "15"
 o.datatype = "uinteger"
 

@@ -490,7 +490,7 @@ void qm_config_defaults(qm_config *c)
     c->read_only = 0;
     c->cache_ttl = 15;
     c->attr_timeout = 60;
-    c->dir_cache_size = 256;
+    c->dir_cache_size = 4096;   /* 内存目录缓存条数；大内存机器可调更大 */
     c->read_ahead_kb = 1024;
     c->mem_cache_mb = 64;
     snprintf(c->cache_dir, sizeof(c->cache_dir), "/mnt/nvme0n1p5/quark-cache");

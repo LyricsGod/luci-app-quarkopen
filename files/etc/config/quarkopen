@@ -27,7 +27,7 @@ config quarkopen 'quarkopen'
 	# 属性缓存秒数，决定 ls 快不快（FUSE 层参数）
 	option attr_timeout '60'
 	# 内存目录缓存条数（界面不暴露，需要时手动改）
-	option dir_cache_size '256'
+	option dir_cache_size '4096'
 	# FUSE 预读窗口（KB），实际读块大小由 file_cache_block_kb 决定
 	option read_ahead_kb '1024'
 

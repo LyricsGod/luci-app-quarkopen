@@ -755,14 +755,11 @@ static int list_dir_entries(node *n, qfile_list *out)
     char err[512];
     const char *fid = (n->fid[0] && strcmp(n->fid, "0") != 0) ? n->fid : "0";
 
-    if (cache_dir_get(fid, out) == 0)
-        return 0;
-
-    if (quark_list(g_fs.q, fid, out, err, sizeof(err)) != 0) {
+    /* 统一走内存→磁盘→API 三级缓存，命中后回填内存 */
+    if (quark_list_dir(g_fs.q, fid, out, err, sizeof(err)) != 0) {
         LOGE("列目录 %s 失败: %s", n->path, err);
         return -1;
     }
-    cache_dir_put(fid, out);
     return 0;
 }
 
@@ -1832,8 +1829,15 @@ int qm_fs_run(const qm_config *cfg, qquark *q)
     g_fs.gid = getgid();
     pthread_mutex_init(&g_fs.lock, NULL);
     block_locks_init();
-    /* 把 UCI 里的缓存参数真正接到驱动层 */
-    quark_cache_config(cfg->cache_ttl, cfg->dir_cache_size);
+    /* 把 UCI 里的缓存参数真正接到驱动层。
+     * 内存目录缓存的 TTL 跟随磁盘 TTL（小时级），而不是进程内 LOOKUP 的
+     * cache_ttl（15 秒）——后者太短，Jellyfin 长时间扫描会反复回源。 */
+    {
+        int mem_ttl_sec = cfg->dir_cache_ttl_hours * 3600;
+        if (mem_ttl_sec <= 0)
+            mem_ttl_sec = cfg->cache_ttl;   /* 磁盘 TTL=0 时退回 cache_ttl */
+        quark_cache_config(mem_ttl_sec, cfg->dir_cache_size);
+    }
 
     mkdir_p(cfg->mountpoint, 0755);
 
@@ -1900,6 +1904,11 @@ main_loop:
         g_fs.next_id = FUSE_ROOT_ID + 1;
         LOGI("根节点 nodeid=%llu fid=0", (unsigned long long)rn->id);
     }
+
+    /* 预热：把磁盘上已缓存的目录树加载进内存。
+     * 放在线程池启动前做，避免并发访问正在填充的内存缓存。 */
+    if (cache_available())
+        quark_prewarm_cache();
 
     if (pool_init() != 0)
         LOGE("线程池初始化失败，退化为单线程");

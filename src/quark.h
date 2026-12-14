@@ -57,6 +57,9 @@ int quark_refresh_token(qquark *q, char *err, size_t errcap);
 /* ------------------------------------------------------- 目录 / 文件 */
 /* 返回 0 成功，list 需 qfile_list_free() */
 int quark_list(qquark *q, const char *parent_fid, qfile_list *list, char *err, size_t errcap);
+/* 统一目录读取：内存→磁盘→API 三级缓存，命中回填。
+ * READDIR/LOOKUP 都应走这里；返回 0 成功，list 需 qfile_list_free()。 */
+int quark_list_dir(qquark *q, const char *parent_fid, qfile_list *list, char *err, size_t errcap);
 void qfile_list_free(qfile_list *l);
 void qfile_free(qfile *f);
 /* 在 parent 下按名字找，找到返回 1 并写 out */
@@ -90,5 +93,7 @@ void quark_cache_upsert(const char *parent_fid, const qfile *f);
 void quark_cache_invalidate(const char *parent_fid);
 /* 配置目录缓存：ttl 秒（0=不缓存）、limit 条数 */
 void quark_cache_config(int ttl_sec, int limit);
+/* 启动预热：把磁盘已缓存目录树加载进内存（只读磁盘，不打 API） */
+int quark_prewarm_cache(void);
 
 #endif
