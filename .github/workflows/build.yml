@@ -41,12 +41,24 @@ jobs:
           path: .toolchains
           key: sdk-24.10.3-${{ matrix.arch }}-v1
 
+      - name: Resolve package version
+        id: ver
+        run: |
+          # tag 触发时用 tag 名（去掉前缀 v），否则用 1.0.0
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="1.0.0"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "包版本: $V"
+
       - name: Cross-compile and package
         run: |
           chmod +x ./cross-build.sh ./build-ipk.sh
           ./cross-build.sh "${{ matrix.arch }}"
         env:
-          VERSION: "1.1.0"
+          VERSION: ${{ steps.ver.outputs.version }}
           RELEASE: "1"
 
       - name: List artifacts
