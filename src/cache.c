@@ -346,6 +346,9 @@ void cache_dir_put(const char *fid, const qfile_list *list)
     pthread_mutex_lock(&g_dir_lock);
     dir_put_nolock(fid, list);
     pthread_mutex_unlock(&g_dir_lock);
+    /* 磁盘刷新后同步内存：内存优先链路下，不同步会导致刷新不生效。
+     * 放在 g_dir_lock 外调用，避免与 quark.c 的 g_cache_lock 形成锁嵌套。 */
+    quark_cache_replace(fid, list);
 }
 
 /* 单个条目写入目录缓存：读出现有列表，按名字替换或追加，再原子写回。
@@ -474,6 +477,8 @@ void cache_dir_invalidate(const char *fid)
     pthread_mutex_lock(&g_dir_lock);
     unlink(path);
     pthread_mutex_unlock(&g_dir_lock);
+    /* 同步清掉内存对应目录，否则内存优先链路仍返回旧内容 */
+    quark_cache_invalidate(fid);
 }
 
 void cache_dir_invalidate_all(void)
@@ -483,6 +488,8 @@ void cache_dir_invalidate_all(void)
     pthread_mutex_lock(&g_dir_lock);
     rm_rf_contents(C.dirs);
     pthread_mutex_unlock(&g_dir_lock);
+    /* 全量失效同步清内存 */
+    quark_cache_flush_all();
     LOGI("目录缓存已全部清空");
 }
 
@@ -954,6 +961,8 @@ int64_t cache_purge(void)
     C.used_bytes = 0;
     C.used_files = 0;
     pthread_mutex_unlock(&C.lock);
+    /* 同步清空内存目录缓存，否则清空后仍从内存返回旧目录 */
+    quark_cache_flush_all();
     LOGI("缓存已清空，释放 %lld MB", (long long)(freed / 1048576));
     return freed;
 }

@@ -185,6 +185,24 @@ void quark_cache_invalidate(const char *parent_fid)
     cache_invalidate(parent_fid && *parent_fid ? parent_fid : "0");
 }
 
+/* 磁盘目录缓存刷新后，用新列表整体替换内存缓存。
+ * 必须整体替换而不是失效——失效后若此时有并发 LOOKUP 命中旧内存项，
+ * 会取到已经被磁盘删掉的文件。 */
+void quark_cache_replace(const char *fid, const qfile_list *list)
+{
+    if (!fid)
+        fid = "0";
+    cache_invalidate(fid);
+    if (list)
+        cache_put(fid, list);
+}
+
+/* 磁盘目录缓存全量失效后，同步清空内存缓存 */
+void quark_cache_flush_all(void)
+{
+    cache_flush_all();
+}
+
 /* 写入成功后乐观更新内存目录缓存：父目录缓存存在时，直接按名字插入/替换
  * 条目，不必再回查整个列表；父目录没有缓存时什么都不做（下次访问会拉取）。
  * 避免用不完整的列表覆盖缓存。 */

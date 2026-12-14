@@ -88,6 +88,10 @@ int quark_upload(qquark *q, const char *local_path, const char *parent_fid,
 
 /* 会话缓存失效（目录列表变更后调用） */
 void quark_cache_flush(qquark *q);
+/* 用一份新列表整体替换内存目录缓存（磁盘缓存刷新后同步调用） */
+void quark_cache_replace(const char *fid, const qfile_list *list);
+/* 清空全部内存目录缓存（磁盘全量失效/TTL 到期后同步调用） */
+void quark_cache_flush_all(void);
 /* 写操作成功后乐观更新内存目录缓存（父目录缓存存在时才更新） */
 void quark_cache_upsert(const char *parent_fid, const qfile *f);
 void quark_cache_invalidate(const char *parent_fid);
