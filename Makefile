@@ -13,6 +13,9 @@ OBJ      := $(SRC:.c=.o)
 
 CFLAGS   ?= -O2 -Wall -Wextra -std=gnu99
 CFLAGS   += -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64
+# 版本号由构建脚本注入（build-ipk.sh 会把包版本传给 make）
+VERSION  ?= 1.0.0
+CFLAGS   += -DQM_VERSION=\"$(VERSION)\"
 # 交叉编译架构相关 flags（由 cross-build.sh 通过 make 传入或环境变量提供）
 CFLAGS   += $(ARCH_CFLAGS)
 LDFLAGS  +=
@@ -36,6 +39,10 @@ $(BIN): $(OBJ)
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+# 版本号可能通过 VERSION= 变化，main.o 强制重建以嵌入最新版本
+src/main.o: FORCE
+FORCE:
 
 clean:
 	rm -f $(OBJ) $(BIN)

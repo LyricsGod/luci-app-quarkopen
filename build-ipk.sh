@@ -41,6 +41,11 @@ for t in ar tar gzip; do
 	command -v $t >/dev/null 2>&1 || { echo "错误：缺少打包工具 $t"; exit 1; }
 done
 
+# 确保二进制内嵌的版本号与包版本一致（make VERSION=... 会重新链接）
+if [ -f "$HERE/Makefile" ] && [ -f "$HERE/quarkopen" ]; then
+    make -C "$HERE" VERSION="$VERSION" >/dev/null 2>&1 || true
+fi
+
 say "== 打包 $PKG $VERSION-$RELEASE ($ARCH) =="
 
 rm -rf "$WORK"

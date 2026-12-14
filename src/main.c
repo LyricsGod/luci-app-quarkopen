@@ -30,7 +30,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef QM_VERSION
 #define QM_VERSION "1.0.0"
+#endif
 #define QM_PIDFILE "/var/run/quarkopen.pid"
 
 static qm_config g_cfg;

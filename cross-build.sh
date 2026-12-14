@@ -76,7 +76,7 @@ cd "$ROOT"
 
 echo "3/3 编译 + 打包 ..."
 make clean
-make CC="$CC" STRIP="${STRIP:-$TC_BIN/strip}"
+make CC="$CC" STRIP="${STRIP:-$TC_BIN/strip}" VERSION="${VERSION:-1.0.0}"
 
 echo "=== 产物检查 ==="
 ls -lh quarkopen
