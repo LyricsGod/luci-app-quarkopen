@@ -37,14 +37,20 @@ say() { printf '\033[1m%s\033[0m\n' "$*"; }
 
 # ---------------------------------------------------------------- 前置检查
 [ -f "$HERE/quarkopen" ] || { echo "错误：找不到 ./quarkopen，先执行 make"; exit 1; }
+
+# 二进制内嵌版本必须与包版本一致（避免出现包 1.3.0 而程序显示 1.0.0）。
+# 交叉编译由 cross-build.sh 传入 VERSION；本地打包请先 `make VERSION=x.y.z`。
+if [ -x "$HERE/quarkopen" ]; then
+    BIN_VER=$("$HERE/quarkopen" version 2>/dev/null | awk '{print $2}')
+    if [ -n "$BIN_VER" ] && [ "$BIN_VER" != "$VERSION" ]; then
+        echo "错误：二进制版本 $BIN_VER 与包版本 $VERSION 不一致"
+        echo "      请先执行：make VERSION=$VERSION（或使用 cross-build.sh）"
+        exit 1
+    fi
+fi
 for t in ar tar gzip; do
 	command -v $t >/dev/null 2>&1 || { echo "错误：缺少打包工具 $t"; exit 1; }
 done
-
-# 确保二进制内嵌的版本号与包版本一致（make VERSION=... 会重新链接）
-if [ -f "$HERE/Makefile" ] && [ -f "$HERE/quarkopen" ]; then
-    make -C "$HERE" VERSION="$VERSION" >/dev/null 2>&1 || true
-fi
 
 say "== 打包 $PKG $VERSION-$RELEASE ($ARCH) =="
 
