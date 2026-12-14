@@ -868,7 +868,7 @@ static void op_lookup(const struct fuse_in_header *ih, const char *in, size_t in
         found = quark_find_retry(g_fs.q, parent->fid[0] ? parent->fid : "0", name, &f,
                                  err, sizeof(err));
     if (found < 0) {
-        LOGD("lookup %s 出错: %s", path, err);
+        LOGW("lookup %s 出错: %s", path, err);
         reply_err(ih->unique, EIO);
         return;
     }

@@ -306,25 +306,87 @@ static int raw_request(qquark *q, const char *method, const char *path, const ch
     return 0;
 }
 
-/* 带 token 自动续期的请求；成功返回 0，body 为 malloc 字符串 */
+/* ---- 限流/临时错误退避 ----
+ * 夸克 API 在高并发列目录（Jellyfin 扫描）时会返回 errno=429 限流，
+ * 之前直接失败，FUSE 回 EIO，Jellyfin 就会把读不到的条目当成已删除
+ * 从媒体库移除。这里对 429/5xx 及 HTTP 层临时错误做指数退避重试，
+ * 并在全局记录一个冷却截止时间，让并发线程一起放缓，避免重试风暴。 */
+static pthread_mutex_t g_retry_lock = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_cooldown_until = 0;   /* ms，所有线程共享的退避截止时间 */
+
+static int is_retryable_errno(int e)
+{
+    return e == 429 || (e >= 500 && e < 600) || e == 503 || e == 504;
+}
+
+static void retry_cooldown(int64_t ms)
+{
+    int64_t until = now_ms() + ms;
+    pthread_mutex_lock(&g_retry_lock);
+    if (until > g_cooldown_until)
+        g_cooldown_until = until;
+    pthread_mutex_unlock(&g_retry_lock);
+}
+
+static void retry_wait_cooldown(void)
+{
+    int64_t wait;
+    for (;;) {
+        pthread_mutex_lock(&g_retry_lock);
+        wait = g_cooldown_until - now_ms();
+        pthread_mutex_unlock(&g_retry_lock);
+        if (wait <= 0)
+            break;
+        if (wait > 2000)
+            wait = 2000;
+        sleep_ms((int)wait);
+    }
+}
+
+/* 带 token 自动续期 + 限流退避重试的请求；成功返回 0，body 为 malloc 字符串 */
 static int quark_request(qquark *q, const char *method, const char *path, const char *body,
                          char **out_body, char *err, size_t errcap)
 {
     int errno_v = 0;
     char info[512];
     int attempt;
+    int token_retried = 0;
+    int retry_count = 0;
+    const int max_retries = 4;     /* 429/5xx/临时网络错误最多重试 4 次 */
+    int64_t backoff_ms = 800;      /* 初始退避 0.8s，逐次翻倍，封顶 8s */
 
-    for (attempt = 0; attempt < 2; attempt++) {
-        if (raw_request(q, method, path, body, out_body, &errno_v, info, sizeof(info),
-                        err, errcap) != 0)
+    for (attempt = 0; attempt < 2 + max_retries; attempt++) {
+        int r;
+
+        retry_wait_cooldown();     /* 别的线程刚被限流，先一起等冷却 */
+
+        r = raw_request(q, method, path, body, out_body, &errno_v, info, sizeof(info),
+                        err, errcap);
+        if (r != 0) {
+            /* HTTP 层错误（curl 超时/连接失败等）：重试 */
+            if (retry_count < max_retries) {
+                retry_count++;
+                LOGW("请求 %s %s 临时失败，%lldms 后重试 (%d/%d): %s",
+                     method, path, (long long)backoff_ms, retry_count, max_retries,
+                     err && *err ? err : "http error");
+                sleep_ms((int)backoff_ms);
+                if (backoff_ms < 8000)
+                    backoff_ms *= 2;
+                if (backoff_ms > 8000)
+                    backoff_ms = 8000;
+                continue;
+            }
             return -1;
+        }
 
         if (errno_v == 0)
             return 0;
 
+        /* token 过期/无效：刷新后重试一次 */
         if (errno_v == ERRNO_TOKEN_EXPIRED ||
             (errno_v == ERRNO_TOKEN_INVALID && strstr(info, "access_token"))) {
-            if (attempt == 0) {
+            if (!token_retried) {
+                token_retried = 1;
                 LOGI("access_token 过期，自动刷新");
                 free(*out_body);
                 *out_body = NULL;
@@ -333,12 +395,29 @@ static int quark_request(qquark *q, const char *method, const char *path, const 
                 continue;
             }
         }
+
+        /* 429 限流 / 5xx：指数退避重试，并设置全局冷却让并发线程一起等待 */
+        if (is_retryable_errno(errno_v) && retry_count < max_retries) {
+            retry_count++;
+            retry_cooldown(backoff_ms);
+            LOGW("请求 %s %s 返回 errno=%d，%lldms 后重试 (%d/%d)",
+                 method, path, errno_v, (long long)backoff_ms, retry_count, max_retries);
+            free(*out_body);
+            *out_body = NULL;
+            sleep_ms((int)backoff_ms);
+            if (backoff_ms < 8000)
+                backoff_ms *= 2;
+            if (backoff_ms > 8000)
+                backoff_ms = 8000;
+            continue;
+        }
+
         snprintf(err, errcap, "errno=%d %s", errno_v, info);
         free(*out_body);
         *out_body = NULL;
         return -1;
     }
-    snprintf(err, errcap, "token refresh loop");
+    snprintf(err, errcap, "请求重试次数耗尽");
     return -1;
 }
 
