@@ -62,8 +62,14 @@ end
 -- 一次卡死就会让整个 LuCI 页面转圈打不开，所以必须限时。
 local function sh_timeout(cmd, secs)
 	secs = secs or 3
-	local out = sh("timeout " .. tostring(secs) .. " sh -c " .. q(cmd) .. " 2>/dev/null")
-	return out
+	-- timeout 命令在部分固件（含本机 BusyBox）不存在，之前直接拼
+	-- `timeout 3 sh -c ...` 会报 "timeout: not found" 并返回空，
+	-- 导致顶层目录等所有走这里的字段显示不出来。
+	-- 有 timeout 就用它；没有则退化为直接执行（挂载点正常时很快）。
+	if sh("command -v timeout >/dev/null 2>&1 && echo 1") == "1" then
+		return sh("timeout " .. tostring(secs) .. " sh -c " .. q(cmd) .. " 2>/dev/null")
+	end
+	return sh(cmd)
 end
 
 
@@ -154,8 +160,8 @@ local function collect()
 			d.opts    = op or ""
 		end
 	end
-	-- 挂载点无响应检测：ls 超时说明 FUSE 卡死了
-	d.mount_hung = (d.mounted and (d.topdirs == "" or d.topdirs == "-"))
+	-- 挂载点无响应检测要在 topdirs 取值之后才算，见下方（此处先置 false）
+	d.mount_hung = false
 	d.ro = (d.opts:match("^ro,") ~= nil) or (d.opts:match(",ro,") ~= nil) or (d.opts:match(",ro$") ~= nil)
 	d.allow_other_effective = d.opts:match("allow_other") ~= nil
 
@@ -176,13 +182,25 @@ local function collect()
 		d.runtime, d.mem, d.alive = "-", "-", false
 	end
 
-	-- 挂载点内容（挂载成功才有意义）
+	-- 挂载点内容（挂载成功才有意义）。
+	-- 注意：不要用 `tr '\n' ' '`——经过 q() 单引号转义后命令会损坏，
+	-- 结果为空。取回换行分隔的列表，在 Lua 里替换换行更可靠。
 	if d.mounted then
-		d.topdirs = sh_timeout([[ls -1 ]] .. q(d.mountpoint) .. [[ | head -20 | tr '\n' ' ']], 3)
+		local raw = sh_timeout([[ls -1 ]] .. q(d.mountpoint) .. [[ 2>/dev/null | head -20]], 3)
+		if raw and raw ~= "" then
+			d.topdirs = raw:gsub("\n", " "):gsub("%s+$", "")
+		else
+			d.topdirs = ""
+		end
+		d.entrycount = sh_timeout([[ls -1 ]] .. q(d.mountpoint) .. [[ 2>/dev/null | wc -l]], 3)
+		d.entrycount = d.entrycount:gsub("%s+", "")
+		if d.entrycount == "" then d.entrycount = "0" end
+		-- 挂载成功但 ls 无输出 → FUSE 卡死
+		d.mount_hung = (d.topdirs == "")
 		if d.topdirs == "" then d.topdirs = "-" end
-		d.entrycount = sh_timeout([[ls -1 ]] .. q(d.mountpoint) .. [[ | wc -l | tr -d ' ']], 3)
 	else
 		d.topdirs, d.entrycount = "-", "0"
+		d.mount_hung = false
 	end
 
 	d.logsize = sh([[ls -lh ]] .. q(d.logfile) .. [[ 2>/dev/null | awk '{print $5}']])
