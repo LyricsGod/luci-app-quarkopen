@@ -145,9 +145,9 @@ o:depends("file_cache_enable", "1")
 
 o = s:option(Value, "prefetch_blocks", translate("顺序预读（块数）"),
 	translate("借鉴 rclone 的 vfs-read-ahead：检测到连续播放时，后台提前把后续" ..
-		"几块取回缓存，起播和拖动后更连贯。拖动进度条（随机读）会自动跳过，" ..
-		"不浪费流量。填 0 关闭。"))
-o.default = "2"
+		"若干块取回缓存（4 线程并发，实测并发带宽约 19MB/s），起播和拖动后更连贯。" ..
+		"默认 8 块（64MB）。拖动进度条（随机读）会自动跳过，不浪费流量。填 0 关闭。"))
+o.default = "8"
 o.datatype = "uinteger"
 o:depends("file_cache_enable", "1")
 

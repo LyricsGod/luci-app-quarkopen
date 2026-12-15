@@ -503,7 +503,7 @@ void qm_config_defaults(qm_config *c)
     c->file_cache_enable = 1;
     c->file_cache_mb = 0;
     c->file_cache_block_kb = 8192;
-    c->prefetch_blocks = 2;      /* 顺序播放时后台预读 2 块（共 16MB），随机读自动跳过 */
+    c->prefetch_blocks = 8;      /* 顺序播放时后台预读 8 块（共 64MB），4 worker 并发；随机读自动跳过 */
     c->refresh_layers = 2;
     c->max_upload_mb = 0;
     snprintf(c->log_level, sizeof(c->log_level), "info");

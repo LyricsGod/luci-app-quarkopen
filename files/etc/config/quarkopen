@@ -51,7 +51,7 @@ config quarkopen 'quarkopen'
 	# 块大小（KB），4K 视频建议 8192（8MB）
 	option file_cache_block_kb '8192'
 	# 顺序播放时后台预读后续块数，0 = 关闭；拖动进度条自动跳过
-	option prefetch_blocks '2'
+	option prefetch_blocks '8'
 
 	# ---- 按层/按目录刷新 ----
 	# 默认刷新层数（「按层级刷新」用，2 = 根目录往下两层）

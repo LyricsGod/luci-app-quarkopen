@@ -137,10 +137,13 @@ static pthread_mutex_t *block_lock_for(const char *fid, int64_t idx)
 }
 
 /* ---- 后台顺序预读队列（借鉴 rclone downloader / vfs-read-ahead）----
- * 检测顺序播放后，把后续若干块丢进这个队列，由单独线程提前取回写缓存。
+ * 检测顺序播放后，把后续若干块丢进这个队列，由多个 worker 并发取回写缓存。
+ * 实测单路网盘只有 ~5MB/s，而 4 路并发可达 ~19MB/s，因此用多线程预读
+ * 才能真正喂饱 4K 播放；块锁保证同一块不被两个 worker 重复下载。
  * 任务全部是值拷贝（fid / 直链字符串），不持有 fh_ent/node 指针，
  * 播放结束释放句柄也不受影响。队列满则丢弃，绝不阻塞播放 READ。 */
 #define QM_PREFETCH_QUEUE 64
+#define QM_PREFETCH_WORKERS 4
 typedef struct {
     char   fid[QF_FID_MAX];
     char  *dl_url;     /* strdup，任务自己释放 */
@@ -158,7 +161,7 @@ typedef struct {
 } prefetch_queue;
 
 static prefetch_queue g_pfq;
-static pthread_t g_pf_thread;
+static pthread_t g_pf_threads[QM_PREFETCH_WORKERS];
 static int g_pf_started = 0;
 
 /* --------------------------------------------------------------- 工具 */
@@ -535,18 +538,22 @@ static void *prefetch_thread(void *arg)
             if (cache_file_has(j.fid, j.block_idx)) {
                 pthread_mutex_unlock(bl);
                 free(j.dl_url);
+                LOGD("预读跳过(已缓存) fid=%s blk=%lld", j.fid, (long long)j.block_idx);
                 continue;
             }
             block = (char *)malloc(take);
             if (block) {
                 int got = fetch_range_url(j.dl_url, NULL, start, take, block);
-                if (got > 0)
+                if (got > 0) {
                     cache_file_write(j.fid, j.block_idx, block, (size_t)got);
+                    LOGD("预读完成 fid=%s blk=%lld %d字节", j.fid, (long long)j.block_idx, got);
+                } else {
+                    LOGD("预读失败 fid=%s blk=%lld got=%d", j.fid, (long long)j.block_idx, got);
+                }
                 free(block);
             }
             pthread_mutex_unlock(bl);
             free(j.dl_url);
-            LOGD("预读完成 fid=%s blk=%lld", j.fid, (long long)j.block_idx);
         }
     }
     return NULL;
@@ -561,12 +568,21 @@ static int prefetch_init(void)
     pthread_mutex_init(&g_pfq.lock, NULL);
     pthread_cond_init(&g_pfq.cond, NULL);
     pthread_cond_init(&g_pfq.space, NULL);
-    if (pthread_create(&g_pf_thread, NULL, prefetch_thread, NULL) != 0) {
-        LOGE("预读线程创建失败");
-        return -1;
+    {
+        int i;
+        for (i = 0; i < QM_PREFETCH_WORKERS; i++) {
+            if (pthread_create(&g_pf_threads[i], NULL, prefetch_thread, NULL) != 0) {
+                LOGE("预读 worker %d 创建失败", i);
+                g_pfq.stop = 1;
+                pthread_cond_broadcast(&g_pfq.cond);
+                while (--i >= 0)
+                    pthread_join(g_pf_threads[i], NULL);
+                return -1;
+            }
+        }
     }
     g_pf_started = 1;
-    LOGI("顺序预读线程已启动（队列 %d）", QM_PREFETCH_QUEUE);
+    LOGI("顺序预读已启动：%d 个 worker，队列 %d", QM_PREFETCH_WORKERS, QM_PREFETCH_QUEUE);
     return 0;
 }
 
@@ -579,13 +595,14 @@ static void prefetch_stop(void)
     g_pfq.stop = 1;
     pthread_cond_broadcast(&g_pfq.cond);
     pthread_mutex_unlock(&g_pfq.lock);
-    pthread_join(g_pf_thread, NULL);
+    for (i = 0; i < QM_PREFETCH_WORKERS; i++)
+        pthread_join(g_pf_threads[i], NULL);
     /* 清理未处理的任务 */
     for (i = 0; i < g_pfq.cap; i++)
         free(g_pfq.v[i].dl_url);
     free(g_pfq.v);
     g_pf_started = 0;
-    LOGI("顺序预读线程已停止");
+    LOGI("顺序预读 worker 已停止");
 }
 
 /* 顺序读检测：连续同向读块达到 2 次后，预读后续 N 块。
@@ -617,12 +634,20 @@ static void prefetch_on_read(fh_ent *f, const node *n, int64_t idx)
         pthread_mutex_unlock(&f->pflock);
         return;
     }
-    if (idx <= f->prefetch_upto) {   /* 这批已预读过 */
-        pthread_mutex_unlock(&f->pflock);
-        return;
+    /* 预读必须超前于当前读取位置：从 idx+1 开始。
+     * 之前用 prefetch_upto+1，首次触发时 prefetch_upto=0 导致从块1开始，
+     * 与前台正在读的块重复，worker 二次检查发现已缓存就跳过，形同没预读。 */
+    if (f->prefetch_upto >= idx) {
+        /* 已预读到当前位置或更远：只补预读 idx 之后的、尚未覆盖的部分 */
+        if (f->prefetch_upto - idx >= g_fs.cfg->prefetch_blocks / 2) {
+            pthread_mutex_unlock(&f->pflock);
+            return;   /* 还有足够缓冲，不必重复投递 */
+        }
+        start_idx = f->prefetch_upto + 1;
+    } else {
+        start_idx = idx + 1;         /* 缓冲已耗尽：从当前块之后重新预读 */
     }
-    start_idx = f->prefetch_upto + 1;
-    f->prefetch_upto = idx + g_fs.cfg->prefetch_blocks;
+    f->prefetch_upto = start_idx + g_fs.cfg->prefetch_blocks - 1;
     pthread_mutex_unlock(&f->pflock);
 
     /* 确保直链有效，并在 dlock 内一次性复制（dl_url 由 dlock 保护） */
