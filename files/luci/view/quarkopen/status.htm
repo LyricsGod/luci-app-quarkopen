@@ -276,11 +276,6 @@
 			</div>
 		</div>
 
-		<div class="qm-row">
-			<div class="qm-label"><%:日志级别%></div>
-			<div class="qm-value"><%=pcdata(loglevel)%></div>
-		</div>
-
 	</div>
 </fieldset>
 
@@ -449,24 +444,6 @@
 		</div>
 		<% end %>
 
-	</div>
-</fieldset>
-
-<fieldset class="cbi-section">
-	<h3><%:日志%></h3>
-	<div class="qm-body">
-		<div class="qm-row">
-			<div class="qm-label"><%:日志文件%></div>
-			<div class="qm-value">
-				<code><%=pcdata(logfile)%></code>
-				<% if logsize and logsize ~= "" then %>
-					<span class="qm-sub" style="display:inline"><%=pcdata(logsize)%></span>
-				<% end %>
-			</div>
-		</div>
-		<div class="qm-block">
-			<a class="cbi-button" href="<%=url('admin/nas/quarkopen/logview')%>"><%:打开日志页面（实时刷新/筛选）%></a>
-		</div>
 	</div>
 </fieldset>
 
