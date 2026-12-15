@@ -84,9 +84,10 @@ static qfs g_fs;
 static pthread_mutex_t g_write_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_reply_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* ---- 请求队列（线程池）---- */
-#define QM_NWORKERS   8
-#define QM_QUEUE_MAX  512
+/* ---- 请求队列（线程池）----
+ * 线程数可配置；数组按最大上限静态分配，实际创建数由配置决定。 */
+#define QM_NWORKERS_MAX  64
+#define QM_QUEUE_MAX     512
 
 typedef struct {
     char *data;
@@ -103,8 +104,9 @@ typedef struct {
 } req_queue;
 
 static req_queue g_q;
-static pthread_t g_workers[QM_NWORKERS];
+static pthread_t g_workers[QM_NWORKERS_MAX];
 static int g_workers_started = 0;
+static int g_nworkers = 8;        /* 实际创建的 FUSE 工作线程数 */
 
 static void dispatch(const struct fuse_in_header *ih, const char *buf, size_t msglen);
 
@@ -143,7 +145,7 @@ static pthread_mutex_t *block_lock_for(const char *fid, int64_t idx)
  * 任务全部是值拷贝（fid / 直链字符串），不持有 fh_ent/node 指针，
  * 播放结束释放句柄也不受影响。队列满则丢弃，绝不阻塞播放 READ。 */
 #define QM_PREFETCH_QUEUE 64
-#define QM_PREFETCH_WORKERS 4
+#define QM_PREFETCH_WORKERS_MAX 32
 typedef struct {
     char   fid[QF_FID_MAX];
     char  *dl_url;     /* strdup，任务自己释放 */
@@ -161,8 +163,9 @@ typedef struct {
 } prefetch_queue;
 
 static prefetch_queue g_pfq;
-static pthread_t g_pf_threads[QM_PREFETCH_WORKERS];
+static pthread_t g_pf_threads[QM_PREFETCH_WORKERS_MAX];
 static int g_pf_started = 0;
+static int g_pf_nworkers = 4;     /* 实际创建的预读 worker 数 */
 
 /* --------------------------------------------------------------- 工具 */
 static int write_all(int fd, const void *buf, size_t len)
@@ -570,7 +573,10 @@ static int prefetch_init(void)
     pthread_cond_init(&g_pfq.space, NULL);
     {
         int i;
-        for (i = 0; i < QM_PREFETCH_WORKERS; i++) {
+        g_pf_nworkers = g_fs.cfg->prefetch_workers;
+        if (g_pf_nworkers < 1) g_pf_nworkers = 1;
+        if (g_pf_nworkers > QM_PREFETCH_WORKERS_MAX) g_pf_nworkers = QM_PREFETCH_WORKERS_MAX;
+        for (i = 0; i < g_pf_nworkers; i++) {
             if (pthread_create(&g_pf_threads[i], NULL, prefetch_thread, NULL) != 0) {
                 LOGE("预读 worker %d 创建失败", i);
                 g_pfq.stop = 1;
@@ -582,7 +588,7 @@ static int prefetch_init(void)
         }
     }
     g_pf_started = 1;
-    LOGI("顺序预读已启动：%d 个 worker，队列 %d", QM_PREFETCH_WORKERS, QM_PREFETCH_QUEUE);
+    LOGI("顺序预读已启动：%d 个 worker，队列 %d", g_pf_nworkers, QM_PREFETCH_QUEUE);
     return 0;
 }
 
@@ -595,7 +601,7 @@ static void prefetch_stop(void)
     g_pfq.stop = 1;
     pthread_cond_broadcast(&g_pfq.cond);
     pthread_mutex_unlock(&g_pfq.lock);
-    for (i = 0; i < QM_PREFETCH_WORKERS; i++)
+    for (i = 0; i < g_pf_nworkers; i++)
         pthread_join(g_pf_threads[i], NULL);
     /* 清理未处理的任务 */
     for (i = 0; i < g_pfq.cap; i++)
@@ -1712,14 +1718,22 @@ static int pool_init(void)
     pthread_mutex_init(&g_q.lock, NULL);
     pthread_cond_init(&g_q.cond, NULL);
     pthread_cond_init(&g_q.cond_space, NULL);
-    for (i = 0; i < QM_NWORKERS; i++) {
+    /* 配置值钳制到 [1, QM_NWORKERS_MAX] */
+    g_nworkers = g_fs.cfg->fuse_workers;
+    if (g_nworkers < 1) g_nworkers = 1;
+    if (g_nworkers > QM_NWORKERS_MAX) g_nworkers = QM_NWORKERS_MAX;
+    for (i = 0; i < g_nworkers; i++) {
         if (pthread_create(&g_workers[i], NULL, worker_main, NULL) != 0) {
             LOGE("工作线程创建失败 (%d)", i);
+            g_q.stop = 1;
+            pthread_cond_broadcast(&g_q.cond);
+            while (--i >= 0)
+                pthread_join(g_workers[i], NULL);
             return -1;
         }
     }
     g_workers_started = 1;
-    LOGI("FUSE 线程池启动：%d 个工作线程，队列 %d", QM_NWORKERS, QM_QUEUE_MAX);
+    LOGI("FUSE 线程池启动：%d 个工作线程，队列 %d", g_nworkers, QM_QUEUE_MAX);
     return 0;
 }
 
@@ -1733,7 +1747,7 @@ static void pool_stop(void)
     pthread_cond_broadcast(&g_q.cond);
     pthread_cond_broadcast(&g_q.cond_space);
     pthread_mutex_unlock(&g_q.lock);
-    for (i = 0; i < QM_NWORKERS; i++)
+    for (i = 0; i < g_nworkers; i++)
         pthread_join(g_workers[i], NULL);
     g_workers_started = 0;
     free(g_q.v);

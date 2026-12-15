@@ -565,7 +565,9 @@ void qm_config_defaults(qm_config *c)
     c->file_cache_enable = 1;
     c->file_cache_mb = 0;
     c->file_cache_block_kb = 8192;
-    c->prefetch_blocks = 8;      /* 顺序播放时后台预读 8 块（共 64MB），4 worker 并发；随机读自动跳过 */
+    c->prefetch_blocks = 8;      /* 顺序播放时后台预读 8 块（共 64MB） */
+    c->fuse_workers = 8;         /* FUSE 请求处理线程数 */
+    c->prefetch_workers = 4;     /* 顺序预读并发线程数 */
     c->refresh_layers = 2;
     c->max_upload_mb = 0;
     snprintf(c->log_level, sizeof(c->log_level), "info");
@@ -657,6 +659,10 @@ int qm_config_load_uci(qm_config *c, const char *path)
     if (v) { c->file_cache_block_kb = atoi(v); free(v); }
     v = uci_get(path, sec, "prefetch_blocks");
     if (v) { c->prefetch_blocks = atoi(v); free(v); }
+    v = uci_get(path, sec, "fuse_workers");
+    if (v) { c->fuse_workers = atoi(v); free(v); }
+    v = uci_get(path, sec, "prefetch_workers");
+    if (v) { c->prefetch_workers = atoi(v); free(v); }
     v = uci_get(path, sec, "refresh_layers");
     if (v) { c->refresh_layers = atoi(v); free(v); }
     v = uci_get(path, sec, "max_upload_mb");

@@ -20,6 +20,9 @@ config quarkopen 'quarkopen'
 	option allow_other '1'
 	option allow_write '1'
 	option read_only '0'
+	# 并发线程数
+	option fuse_workers '8'
+	option prefetch_workers '4'
 
 	# ---- 缓存 ----
 	# 内存里的目录缓存秒数（进程内，加速 LOOKUP），0 = 不缓存

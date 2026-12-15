@@ -93,6 +93,8 @@ typedef struct {
     int file_cache_mb;          /* 单个文件缓存上限（MB），0=不限制单文件 */
     int file_cache_block_kb;    /* 缓存块大小（KB） */
     int prefetch_blocks;        /* 顺序读时后台预读后续块数，0=关闭（借鉴 rclone downloader） */
+    int fuse_workers;           /* FUSE 请求处理线程数 */
+    int prefetch_workers;       /* 顺序预读并发线程数 */
     char log_file[256];
     char log_level[16];
     int log_max_kb;             /* 日志文件大小上限（KB），0=不限，超限自动截断保留新日志 */

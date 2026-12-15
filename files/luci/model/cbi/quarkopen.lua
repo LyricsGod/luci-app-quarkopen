@@ -83,6 +83,23 @@ o.default = "0"
 o.rmempty = false
 o.description = translate("打开后整个挂载点不可写，避免误删网盘文件。")
 
+-- ============================================================ 并发性能
+s = m:section(NamedSection, "quarkopen", "quarkopen", translate("并发性能"))
+s.addremove = false
+s.anonymous = false
+
+o = s:option(Value, "fuse_workers", translate("FUSE 工作线程数"),
+	translate("处理文件读写/目录访问的线程数。默认 8，高并发场景（多客户端、Jellyfin 扫描）可调大。" ..
+		"范围 1-64，改完保存应用后重启生效。"))
+o.default = "8"
+o.datatype = "range(1, 64)"
+
+o = s:option(Value, "prefetch_workers", translate("预读并发线程数"),
+	translate("顺序播放时后台并发预取数据块的线程数。实测单路网盘约 5MB/s，" ..
+		"4 路并发约 19MB/s，4K 播放建议 4 或更大。范围 1-32，改完重启生效。"))
+o.default = "4"
+o.datatype = "range(1, 32)"
+
 -- ============================================================ 缓存
 -- 原来分成「性能与缓存」「磁盘缓存」两块，参数语义重复、容易混淆。
 -- 合并成一块，按功能分组：目录缓存 / 文件块缓存 / 容量控制。
