@@ -257,30 +257,6 @@
 </fieldset>
 
 <fieldset class="cbi-section">
-	<h3><%:缓存参数%></h3>
-	<div class="qm-body">
-
-		<div class="qm-row">
-			<div class="qm-label"><%:目录缓存%></div>
-			<div class="qm-value">
-				<%=pcdata(cachettl)%> <%:秒%>
-				<span class="qm-sub"><%:同一目录在这段时间内重复读取走内存缓存；改小会让新文件更快出现，但请求变多。%></span>
-			</div>
-		</div>
-
-		<div class="qm-row">
-			<div class="qm-label"><%:属性缓存%></div>
-			<div class="qm-value">
-				<%=pcdata(attrtmo)%> <%:秒%>
-				<span class="qm-sub"><%:内核缓存文件属性的时间，调大后 ls 更快。%></span>
-			</div>
-		</div>
-
-	</div>
-</fieldset>
-
-
-<fieldset class="cbi-section">
 	<h3><%:缓存%></h3>
 	<div class="qm-body">
 
