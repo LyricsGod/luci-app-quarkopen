@@ -374,7 +374,7 @@ luci-app-quarkopen_1.1.0-1_x86_64.ipk  (gzip)
 
 - 参考仓库：[OpenListTeam/OpenList](https://github.com/OpenListTeam/OpenList)，
   具体是 `drivers/quark_open` 驱动。
-- **驱动配置页面**：[Quark / TV / Open - OpenList Docs](https://doc.oplist.org/guide/drivers/quark_open)
+- **驱动配置页面**：[Quark / TV / Open - OpenList Docs](https://doc.oplist.org/guide/drivers/quark)
   —— 说明 AppID、SignKey、RefreshToken 等凭据的获取与填写方式。本项目所需的
   `app_id` / `sign_key` / `refresh_token` 三个配置项与之对应，可按该页指引获取。
 - 参考内容：**夸克开放平台 API 的调用行为**，包括
