@@ -110,21 +110,6 @@
 		f.action = url;
 		f.submit();
 	}
-	function qm_tail() {
-		var x = new XMLHttpRequest();
-		x.open('POST', '<%=url("admin/nas/quarkopen/log")%>', true);
-		x.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
-		x.onreadystatechange = function() {
-			if (x.readyState != 4) return;
-			var box = document.getElementById('qm_logbox');
-			if (box) {
-				box.textContent = x.responseText || '(空)';
-				box.scrollTop = box.scrollHeight;
-			}
-		};
-		var tok = document.getElementById('qm_token');
-		x.send('token=' + encodeURIComponent(tok ? tok.value : ''));
-	}
 //]]></script>
 
 <form id="qm_form" method="post">
@@ -470,28 +455,18 @@
 <fieldset class="cbi-section">
 	<h3><%:日志%></h3>
 	<div class="qm-body">
-
 		<div class="qm-row">
 			<div class="qm-label"><%:日志文件%></div>
 			<div class="qm-value">
 				<code><%=pcdata(logfile)%></code>
 				<% if logsize and logsize ~= "" then %>
-					<span class="qm-sub" style="display:inline">
-						<%=pcdata(logsize)%>
-						<% if logupd and logupd ~= "" then %>· <%=pcdata(logupd)%><% end %>
-					</span>
+					<span class="qm-sub" style="display:inline"><%=pcdata(logsize)%></span>
 				<% end %>
 			</div>
 		</div>
-
 		<div class="qm-block">
-			<input type="button" class="cbi-button" value="<%:读取日志%>" onclick="qm_tail()" />
-			<input type="button" class="cbi-button cbi-button-reset" value="<%:清空日志%>"
-				onclick="qm_post('<%=url('admin/nas/quarkopen/clearlog')%>')" />
+			<a class="cbi-button" href="<%=url('admin/nas/quarkopen/logview')%>"><%:打开日志页面（实时刷新/筛选）%></a>
 		</div>
-
-		<pre id="qm_logbox" class="qm-pre"><%=pcdata(logtail)%></pre>
-
 	</div>
 </fieldset>
 

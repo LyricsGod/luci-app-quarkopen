@@ -66,5 +66,7 @@ config quarkopen 'quarkopen'
 	# ---- 日志 ----
 	option log_file '/var/log/quarkopen.log'
 	option log_level 'info'
+	# 日志文件大小上限（KB），超限保留最新一半；0=不限
+	option log_max_kb '1024'
 	option debug '0'
 	option state_file '/etc/quarkopen/state.json'

@@ -209,23 +209,15 @@ o.placeholder = "/动漫 2"
 o.rmempty = true
 
 -- ============================================================ 日志
-s = m:section(NamedSection, "quarkopen", "quarkopen", translate("日志"))
+-- 日志相关设置已挪到独立的「日志」页面（含实时刷新与筛选），这里不再重复。
+-- 保留 debug 开关（它同时控制 FUSE 请求级输出，属于高级调试项）。
+s = m:section(NamedSection, "quarkopen", "quarkopen", translate("调试"))
 s.addremove = false
 s.anonymous = false
 
-o = s:option(ListValue, "log_level", translate("日志级别"))
-o:value("error", translate("仅错误"))
-o:value("warn", translate("警告及以上"))
-o:value("info", translate("常规（推荐）"))
-o:value("debug", translate("调试（很啰嗦）"))
-o.default = "info"
-
-o = s:option(Value, "log_file", translate("日志文件"))
-o.default = "/var/log/quarkopen.log"
-o.description = translate("注意 /var 是内存盘，重启会清空。要长期保存请改到 /mnt 下的路径。")
-
 o = s:option(Flag, "debug", translate("调试模式"))
 o.default = "0"
-o.description = translate("打开后等同日志级别 debug，并输出每个 FUSE 请求。")
+o.description = translate("打开后等同日志级别 debug，并输出每个 FUSE 请求。" ..
+	"日志级别/文件/大小请在「日志」页面设置。")
 
 return m

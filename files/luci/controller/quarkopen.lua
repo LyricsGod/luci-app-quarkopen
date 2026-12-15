@@ -300,12 +300,16 @@ function index()
 		call("action_status"), _("运行状态"), 10).leaf = true
 	entry({"admin", "nas", "quarkopen", "config"},
 		cbi("quarkopen"), _("配置"), 20).leaf = true
+	entry({"admin", "nas", "quarkopen", "logview"},
+		call("action_logview"), _("日志"), 30).leaf = true
 
 	entry({"admin", "nas", "quarkopen", "mount"},   post("action_mount")).leaf   = true
 	entry({"admin", "nas", "quarkopen", "umount"},  post("action_umount")).leaf  = true
 	entry({"admin", "nas", "quarkopen", "restart"}, post("action_restart")).leaf = true
 	entry({"admin", "nas", "quarkopen", "check"},   post("action_check")).leaf   = true
+	-- log 是 AJAX 取日志内容接口；logview 才是页面
 	entry({"admin", "nas", "quarkopen", "log"},     post("action_log")).leaf     = true
+	entry({"admin", "nas", "quarkopen", "logsave"}, post("action_logsave")).leaf = true
 	entry({"admin", "nas", "quarkopen", "clearlog"},post("action_clearlog")).leaf= true
 	entry({"admin", "nas", "quarkopen", "cacherefresh"},post("action_cacherefresh")).leaf = true
 	entry({"admin", "nas", "quarkopen", "cachepurge"},  post("action_cachepurge")).leaf   = true
@@ -374,9 +378,18 @@ function action_check()
 	back()
 end
 
+-- AJAX 取日志内容；level=all/E/W/I/D 时服务端按级别过滤，减少传输
 function action_log()
 	local f = uci_get("log_file", "/var/log/quarkopen.log")
-	local body = util.exec([[tail -200 ]] .. q(f) .. [[ 2>/dev/null]]) or ""
+	local lv = http.formvalue("level") or "all"
+	local body
+	if lv == "all" or lv == "" then
+		body = util.exec([[tail -300 ]] .. q(f) .. [[ 2>/dev/null]]) or ""
+	else
+		-- 日志行格式 "MM-DD HH:MM:SS [E] ..."，grep 匹配级别标记
+		body = util.exec([[tail -800 ]] .. q(f) .. [[ 2>/dev/null | grep -F ]] ..
+			q("[" .. lv .. "]") .. [[ | tail -300]]) or ""
+	end
 	http.prepare_content("text/plain; charset=utf-8")
 	-- 直接走 L.print，少一层 http.write 的中间调用；
 	-- 两者在真实 dispatcher 下等价，但这样在桥接环境里更稳。
@@ -386,6 +399,41 @@ function action_log()
 	else
 		http.write(body)
 	end
+end
+
+-- 独立日志页
+function action_logview()
+	flash_sweep()
+	local f = uci_get("log_file", "/var/log/quarkopen.log")
+	local d = {}
+	d.logfile  = f
+	d.loglevel = uci_get("log_level", "info")
+	d.logmaxkb = uci_get("log_max_kb", "1024")
+	d.logsize  = sh([[ls -lh ]] .. q(f) .. [[ 2>/dev/null | awk '{print $5}']])
+	d.logtail  = util.exec([[tail -300 ]] .. q(f) .. [[ 2>/dev/null]]) or ""
+	if d.logtail == "" then d.logtail = "(日志为空)" end
+	luci.template.render("quarkopen/log", d)
+end
+
+-- 保存日志设置（从独立日志页提交）
+function action_logsave()
+	local c = require("luci.model.uci").cursor()
+	local level = http.formvalue("log_level") or "info"
+	local file  = http.formvalue("log_file") or "/var/log/quarkopen.log"
+	local maxkb = http.formvalue("log_max_kb") or "1024"
+	if level ~= "error" and level ~= "warn" and level ~= "info" and level ~= "debug" then
+		level = "info"
+	end
+	if not maxkb:match("^%d+$") then maxkb = "1024" end
+	if file == "" then file = "/var/log/quarkopen.log" end
+	c:set(UCI, SEC, "log_level", level)
+	c:set(UCI, SEC, "log_file", file)
+	c:set(UCI, SEC, "log_max_kb", maxkb)
+	c:commit(UCI)
+	-- 重启服务让新的日志级别/路径/大小生效
+	sh([[ ]] .. INITD .. [[ restart >/dev/null 2>&1]])
+	flash(tr("日志设置已保存，服务已重启生效"))
+	http.redirect(dsp.build_url("admin/nas/quarkopen/logview"))
 end
 
 -- 重建全盘目录缓存。要递归遍历整个网盘，几百个目录要跑几分钟，
@@ -462,5 +510,5 @@ function action_clearlog()
 	local f = uci_get("log_file", "/var/log/quarkopen.log")
 	sh([[: > ]] .. q(f) .. [[ 2>/dev/null]])
 	flash(tr("日志已清空"))
-	back()
+	http.redirect(dsp.build_url("admin/nas/quarkopen/logview"))
 end

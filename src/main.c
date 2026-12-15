@@ -535,7 +535,7 @@ int main(int argc, char **argv)
         qm_log_set_level(QM_ERR);
     else
         qm_log_set_level(QM_INFO);
-    qm_log_set_file(g_cfg.log_file[0] ? g_cfg.log_file : NULL);
+    qm_log_set_file_ex(g_cfg.log_file[0] ? g_cfg.log_file : NULL, g_cfg.log_max_kb);
 
     if (argc < 2) {
         usage(argv[0]);

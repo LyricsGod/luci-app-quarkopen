@@ -16,23 +16,79 @@
 static qm_level g_level = QM_INFO;
 static FILE *g_logfp = NULL;
 static int g_log_ready = 0;
+static char g_log_path[256] = "";
+static long g_log_max_bytes = 0;   /* 0=不限 */
+
+/* 日志超限截断：保留文件后半部分（最新日志），避免无限增长。
+ * 用临时文件重写，失败则跳过本次截断，不影响主流程。 */
+static void log_truncate_if_needed(void)
+{
+    struct stat st;
+    FILE *fp;
+    long keep;
+    long total;
+    char tmp[280];
+
+    if (!g_logfp || !g_log_path[0] || g_log_max_bytes <= 0)
+        return;
+    if (fflush(g_logfp) != 0)
+        return;
+    if (stat(g_log_path, &st) != 0 || st.st_size <= g_log_max_bytes)
+        return;
+
+    total = (long)st.st_size;
+    keep = g_log_max_bytes / 2;    /* 保留一半，减少频繁截断 */
+    fp = fopen(g_log_path, "rb");
+    if (!fp)
+        return;
+    if (fseek(fp, total - keep, SEEK_SET) != 0) {
+        fclose(fp);
+        return;
+    }
+    snprintf(tmp, sizeof(tmp), "%s.truncate.tmp", g_log_path);
+    {
+        FILE *out = fopen(tmp, "wb");
+        if (out) {
+            char buf[8192];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), fp)) > 0)
+                fwrite(buf, 1, n, out);
+            fclose(out);
+            fflush(g_logfp);
+            fclose(g_logfp);
+            rename(tmp, g_log_path);
+            g_logfp = fopen(g_log_path, "a");
+            if (g_logfp)
+                setvbuf(g_logfp, NULL, _IOLBF, 0);
+        }
+    }
+    fclose(fp);
+}
 
 void qm_log_set_level(qm_level lv) { g_level = lv; }
 
 qm_level qm_log_level(void) { return g_level; }
 
-void qm_log_set_file(const char *path)
+void qm_log_set_file_ex(const char *path, int max_kb)
 {
     if (g_logfp && g_logfp != stderr) {
         fclose(g_logfp);
         g_logfp = NULL;
     }
+    g_log_path[0] = '\0';
+    g_log_max_bytes = max_kb > 0 ? (long)max_kb * 1024 : 0;
     if (path && *path) {
+        snprintf(g_log_path, sizeof(g_log_path), "%s", path);
         g_logfp = fopen(path, "a");
         if (g_logfp)
             setvbuf(g_logfp, NULL, _IOLBF, 0);
     }
     g_log_ready = 1;
+}
+
+void qm_log_set_file(const char *path)
+{
+    qm_log_set_file_ex(path, 0);
 }
 
 void qm_logf(qm_level lv, const char *fmt, ...)
@@ -46,6 +102,12 @@ void qm_logf(qm_level lv, const char *fmt, ...)
 
     if (lv > g_level)
         return;
+    /* 每 16 条检查一次大小，避免每条都 stat */
+    {
+        static unsigned int tick = 0;
+        if ((++tick & 15) == 0)
+            log_truncate_if_needed();
+    }
     localtime_r(&now, &tmv);
     strftime(ts, sizeof(ts), "%m-%d %H:%M:%S", &tmv);
 
@@ -507,6 +569,7 @@ void qm_config_defaults(qm_config *c)
     c->refresh_layers = 2;
     c->max_upload_mb = 0;
     snprintf(c->log_level, sizeof(c->log_level), "info");
+    c->log_max_kb = 1024;       /* 日志上限 1MB，0=不限 */
     snprintf(c->user_agent, sizeof(c->user_agent),
              "go-resty/3.0.0-beta.1 (https://resty.dev)");
 }
@@ -548,6 +611,8 @@ int qm_config_load_uci(qm_config *c, const char *path)
     v = uci_get(path, sec, "root_folder_id");    copy_opt(c->root_folder_id, sizeof(c->root_folder_id), v);
     v = uci_get(path, sec, "log_file");          copy_opt(c->log_file, sizeof(c->log_file), v);
     v = uci_get(path, sec, "log_level");         copy_opt(c->log_level, sizeof(c->log_level), v);
+    v = uci_get(path, sec, "log_max_kb");
+    if (v) { c->log_max_kb = atoi(v); free(v); }
     v = uci_get(path, sec, "state_file");        copy_opt(c->state_file, sizeof(c->state_file), v);
     v = uci_get(path, sec, "user_agent");        copy_opt(c->user_agent, sizeof(c->user_agent), v);
 
@@ -629,6 +694,7 @@ int qm_config_load_env(qm_config *c)
     ENVI("QM_FILE_CACHE", file_cache_enable);
     ENVS("QM_LOG_FILE", log_file);
     ENVS("QM_LOG_LEVEL", log_level);
+    ENVI("QM_LOG_MAX_KB", log_max_kb);
     ENVI("QM_ALLOW_WRITE", allow_write);
     ENVI("QM_READ_ONLY", read_only);
     ENVI("QM_DEBUG", debug);

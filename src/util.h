@@ -11,6 +11,8 @@ typedef enum { QM_ERR = 0, QM_WARN, QM_INFO, QM_DBG } qm_level;
 
 void qm_log_set_level(qm_level lv);
 void qm_log_set_file(const char *path);
+/* 设置日志文件及大小上限（KB，0=不限） */
+void qm_log_set_file_ex(const char *path, int max_kb);
 qm_level qm_log_level(void);
 void qm_logf(qm_level lv, const char *fmt, ...);
 
@@ -93,6 +95,7 @@ typedef struct {
     int prefetch_blocks;        /* 顺序读时后台预读后续块数，0=关闭（借鉴 rclone downloader） */
     char log_file[256];
     char log_level[16];
+    int log_max_kb;             /* 日志文件大小上限（KB），0=不限，超限自动截断保留新日志 */
     char state_file[256];
     char user_agent[160];
     int max_upload_mb;

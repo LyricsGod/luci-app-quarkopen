@@ -19,6 +19,7 @@ BIN_DST="$DESTDIR$PREFIX/bin/quarkopen"
 LUA_CTRL_DST="$DESTDIR$PREFIX/lib/lua/luci/controller/quarkopen.lua"
 LUA_CBI_DST="$DESTDIR$PREFIX/lib/lua/luci/model/cbi/quarkopen.lua"
 LUA_VIEW_DST="$DESTDIR$PREFIX/lib/lua/luci/view/quarkopen/status.htm"
+LUA_LOGVIEW_DST="$DESTDIR$PREFIX/lib/lua/luci/view/quarkopen/log.htm"
 ACL_DST="$DESTDIR$PREFIX/share/rpcd/acl.d/luci-app-quarkopen.json"
 INIT_DST="$DESTDIR$ETCDIR/init.d/quarkopen"
 CONF_DST="$DESTDIR$ETCDIR/config/quarkopen"
@@ -30,7 +31,7 @@ do_uninstall() {
 	say "== 卸载 quarkopen =="
 	[ -x "$DESTDIR$PREFIX/bin/quarkopen" ] && "$DESTDIR$PREFIX/bin/quarkopen" stop 2>/dev/null || true
 	[ -x "$DESTDIR$ETCDIR/init.d/quarkopen" ] && "$DESTDIR$ETCDIR/init.d/quarkopen" disable 2>/dev/null || true
-	rm -f "$BIN_DST" "$LUA_CTRL_DST" "$LUA_CBI_DST" "$LUA_VIEW_DST" \
+	rm -f "$BIN_DST" "$LUA_CTRL_DST" "$LUA_CBI_DST" "$LUA_VIEW_DST" "$LUA_LOGVIEW_DST" \
 	      "$ACL_DST" "$INIT_DST"
 	# 旧版本装过的 menu.d 一并清掉
 	rm -f "$DESTDIR$PREFIX/share/luci/menu.d/luci-app-quarkopen.json"
@@ -110,6 +111,11 @@ mkdir -p "$(dirname "$LUA_VIEW_DST")"
 cp -f files/luci/view/quarkopen/status.htm "$LUA_VIEW_DST"
 chmod 0644 "$LUA_VIEW_DST"
 say "  $LUA_VIEW_DST"
+
+mkdir -p "$(dirname "$LUA_LOGVIEW_DST")"
+cp -f files/luci/view/quarkopen/log.htm "$LUA_LOGVIEW_DST"
+chmod 0644 "$LUA_LOGVIEW_DST"
+say "  $LUA_LOGVIEW_DST"
 
 mkdir -p "$(dirname "$ACL_DST")"
 cp -f files/luci/acl.d/luci-app-quarkopen.json "$ACL_DST"

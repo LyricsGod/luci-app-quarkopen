@@ -89,12 +89,14 @@ chmod 0700 "$D/etc/quarkopen"
 cp -f files/luci/controller/$APP.lua "$D/usr/lib/lua/luci/controller/$APP.lua"
 cp -f files/luci/model/cbi/$APP.lua   "$D/usr/lib/lua/luci/model/cbi/$APP.lua"
 cp -f files/luci/view/$APP/status.htm "$D/usr/lib/lua/luci/view/$APP/status.htm"
+cp -f files/luci/view/$APP/log.htm    "$D/usr/lib/lua/luci/view/$APP/log.htm"
 cp -f files/luci/acl.d/luci-app-$APP.json "$D/usr/share/rpcd/acl.d/luci-app-$APP.json"
 
 chmod 0644 \
 	"$D/usr/lib/lua/luci/controller/$APP.lua" \
 	"$D/usr/lib/lua/luci/model/cbi/$APP.lua" \
 	"$D/usr/lib/lua/luci/view/$APP/status.htm" \
+	"$D/usr/lib/lua/luci/view/$APP/log.htm" \
 	"$D/usr/share/rpcd/acl.d/luci-app-$APP.json"
 
 # 记录文件清单，供卸载脚本使用
