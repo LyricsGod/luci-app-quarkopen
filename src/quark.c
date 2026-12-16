@@ -30,6 +30,10 @@ typedef struct cache_ent {
     char fid[QF_FID_MAX];
     qfile_list list;
     int64_t ts;
+    /* 这条内存项对应的磁盘 .idx 版本（mtime_ns + 文件大小）。
+     * 独立进程刷新磁盘缓存后签名变化，主进程据此丢弃过期内存项。 */
+    int64_t disk_mtime_ns;
+    int64_t disk_size;
     struct cache_ent *next;
 } cache_ent;
 
@@ -123,7 +127,8 @@ static cache_ent *cache_find_locked(const char *fid)
     return NULL;
 }
 
-static void cache_put(const char *fid, const qfile_list *list)
+static void cache_put(const char *fid, const qfile_list *list,
+                      int64_t disk_mtime_ns, int64_t disk_size)
 {
     cache_ent *e = (cache_ent *)calloc(1, sizeof(cache_ent));
     int i;
@@ -131,6 +136,8 @@ static void cache_put(const char *fid, const qfile_list *list)
         return;
     snprintf(e->fid, sizeof(e->fid), "%s", fid);
     e->ts = now_ms();
+    e->disk_mtime_ns = disk_mtime_ns;
+    e->disk_size = disk_size;
     for (i = 0; i < list->count; i++) {
         qfile *dst = qfile_list_push(&e->list);
         if (!dst)
@@ -190,11 +197,19 @@ void quark_cache_invalidate(const char *parent_fid)
  * 会取到已经被磁盘删掉的文件。 */
 void quark_cache_replace(const char *fid, const qfile_list *list)
 {
+    int64_t dm = 0, ds = 0;
+
     if (!fid)
         fid = "0";
     cache_invalidate(fid);
-    if (list)
-        cache_put(fid, list);
+    if (list) {
+        /* 磁盘文件刚写完，记录它的签名；之后独立进程再改写就能被识别 */
+        if (cache_dir_signature(fid, &dm, &ds) != 0) {
+            dm = 0;
+            ds = 0;
+        }
+        cache_put(fid, list, dm, ds);
+    }
 }
 
 /* 磁盘目录缓存全量失效后，同步清空内存缓存 */
@@ -717,12 +732,32 @@ int quark_list(qquark *q, const char *parent_fid, qfile_list *list, char *err, s
 static int list_cached(qquark *q, const char *fid, qfile_list *out, char *err, size_t errcap)
 {
     int hit = 0;
+    int stale = 0;
     int i;
 
     /* 第一级：内存缓存 */
     pthread_mutex_lock(&g_cache_lock);
     {
         cache_ent *e = cache_find_locked(fid);
+        if (e) {
+            int64_t dm = 0, ds = 0;
+            int have_disk = (cache_dir_signature(fid, &dm, &ds) == 0);
+
+            if (have_disk && e->disk_size > 0 &&
+                (dm != e->disk_mtime_ns || ds != e->disk_size)) {
+                /* 磁盘缓存被独立进程（cacherefresh/refreshlayers）重写，
+                 * 内存项已过期：放弃命中，下面从磁盘重载。
+                 * 文件暂时不存在（全盘重建先清空目录）时保留内存项，
+                 * 避免重建期间访问退化成直接打 API。 */
+                LOGD("内存目录缓存过期: fid=%s（磁盘已更新），改为重载", fid);
+                stale = 1;
+                e = NULL;
+            } else if (e->disk_size == 0 && have_disk) {
+                /* 该项是 API 拉取后写入内存的，磁盘文件随后落盘，补记签名 */
+                e->disk_mtime_ns = dm;
+                e->disk_size = ds;
+            }
+        }
         if (e) {
             memset(out, 0, sizeof(*out));
             for (i = 0; i < e->list.count; i++) {
@@ -736,13 +771,18 @@ static int list_cached(qquark *q, const char *fid, qfile_list *out, char *err, s
         }
     }
     pthread_mutex_unlock(&g_cache_lock);
+    if (stale)
+        cache_invalidate(fid);   /* 丢掉过期内存项，避免与新回填项重复 */
     if (hit)
         return 0;
 
     /* 第二级：磁盘目录缓存（.idx）。命中后回填内存，后续访问零磁盘 I/O。 */
-    if (cache_dir_get(fid, out) == 0 && out->count > 0) {
-        cache_put(fid, out);   /* 回填内存 */
-        return 0;
+    {
+        int64_t dm = 0, ds = 0;
+        if (cache_dir_get_sig(fid, out, &dm, &ds) == 0 && out->count > 0) {
+            cache_put(fid, out, dm, ds);   /* 回填内存，记录磁盘版本 */
+            return 0;
+        }
     }
     /* cache_dir_get 失败时可能已部分填充，清掉再走 API */
     qfile_list_free(out);
@@ -751,8 +791,8 @@ static int list_cached(qquark *q, const char *fid, qfile_list *out, char *err, s
     /* 第三级：打 API */
     if (quark_list(q, fid, out, err, errcap) != 0)
         return -1;
-    cache_put(fid, out);       /* 内存 */
-    cache_dir_put(fid, out);   /* 磁盘：落盘供重启后使用 */
+    /* 磁盘落盘并同步内存（cache_dir_put 内部会 quark_cache_replace） */
+    cache_dir_put(fid, out);
     return 0;
 }
 
@@ -791,11 +831,14 @@ int quark_prewarm_cache(void)
         if (i)
             continue;
 
-        if (cache_dir_get(fid, &l) != 0 || l.count == 0) {
-            qfile_list_free(&l);
-            continue;
+        {
+            int64_t dm = 0, ds = 0;
+            if (cache_dir_get_sig(fid, &l, &dm, &ds) != 0 || l.count == 0) {
+                qfile_list_free(&l);
+                continue;
+            }
+            cache_put(fid, &l, dm, ds);   /* 回填内存，记录磁盘版本 */
         }
-        cache_put(fid, &l);   /* 回填内存 */
         loaded++;
 
         /* 子目录入队 */
@@ -1565,4 +1608,3 @@ int quark_upload(qquark *q, const char *local_path, const char *parent_fid,
     json_free(jv);
     return -1;
 }
-

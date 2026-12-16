@@ -36,6 +36,16 @@ int cache_available(void);
  * 未命中或已过期返回 -1。 */
 int cache_dir_get(const char *fid, qfile_list *list);
 
+/* 同 cache_dir_get，同时返回所读缓存文件的磁盘签名（mtime_ns + 文件大小）。
+ * 签名用于回填内存缓存时记录版本，主进程据此判断独立进程是否重写过
+ * 该目录的磁盘缓存（cacherefresh / refreshlayers）。sig 可为 NULL。 */
+int cache_dir_get_sig(const char *fid, qfile_list *list,
+                      int64_t *mtime_ns, int64_t *size);
+
+/* 取目录缓存文件的磁盘签名。返回 0 表示文件存在并已填充签名，
+ * -1 表示缓存未启用或文件不存在。 */
+int cache_dir_signature(const char *fid, int64_t *mtime_ns, int64_t *size);
+
 /* 写目录缓存（dir_cache_persist 关闭时只更新内存计数） */
 void cache_dir_put(const char *fid, const qfile_list *list);
 

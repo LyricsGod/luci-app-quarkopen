@@ -55,7 +55,8 @@ static struct {
 /* 目录缓存文件的读写锁：FUSE 线程池并发访问，且 upsert 需要读-改-写原子 */
 static pthread_mutex_t g_dir_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static int dir_get_nolock(const char *fid, qfile_list *list);
+static int dir_get_nolock(const char *fid, qfile_list *list,
+                          int64_t *mtime_ns, int64_t *size);
 static void dir_put_nolock(const char *fid, const qfile_list *list);
 
 /* ------------------------------------------------------------ 工具 */
@@ -248,21 +249,63 @@ static void dir_cache_path(const char *fid, char *out, size_t cap)
     snprintf(out, cap, "%s/%s.idx", C.dirs, name);
 }
 
+/* 缓存文件的磁盘签名：mtime(ns) + 大小。独立进程（cacherefresh/refreshlayers）
+ * 写盘后签名会变化，主进程据此丢弃过期的内存目录缓存。 */
+int cache_dir_signature(const char *fid, int64_t *mtime_ns, int64_t *size)
+{
+    char path[512];
+    struct stat st;
+
+    if (mtime_ns)
+        *mtime_ns = 0;
+    if (size)
+        *size = 0;
+    if (!C.enabled || !C.persist_dir)
+        return -1;
+    if (!fid)
+        fid = "0";
+    dir_cache_path(fid, path, sizeof(path));
+    if (stat(path, &st) != 0)
+        return -1;
+    if (mtime_ns)
+        *mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+    if (size)
+        *size = (int64_t)st.st_size;
+    return 0;
+}
+
 int cache_dir_get(const char *fid, qfile_list *list)
 {
     int rc;
     pthread_mutex_lock(&g_dir_lock);
-    rc = dir_get_nolock(fid, list);
+    rc = dir_get_nolock(fid, list, NULL, NULL);
     pthread_mutex_unlock(&g_dir_lock);
     return rc;
 }
 
-static int dir_get_nolock(const char *fid, qfile_list *list)
+int cache_dir_get_sig(const char *fid, qfile_list *list,
+                      int64_t *mtime_ns, int64_t *size)
+{
+    int rc;
+    pthread_mutex_lock(&g_dir_lock);
+    rc = dir_get_nolock(fid, list, mtime_ns, size);
+    pthread_mutex_unlock(&g_dir_lock);
+    return rc;
+}
+
+static int dir_get_nolock(const char *fid, qfile_list *list,
+                          int64_t *mtime_ns, int64_t *size)
 {
     char path[512];
     FILE *fp;
     dir_file_hdr hdr;
     int i;
+    struct stat st;
+
+    if (mtime_ns)
+        *mtime_ns = 0;
+    if (size)
+        *size = 0;
 
     if (!C.enabled || !C.persist_dir)
         return -1;
@@ -273,6 +316,13 @@ static int dir_get_nolock(const char *fid, qfile_list *list)
     fp = fopen(path, "rb");
     if (!fp)
         return -1;
+    /* 用同一个 fd 取签名，保证签名与读到的内容来自同一个文件版本 */
+    if (fstat(fileno(fp), &st) == 0) {
+        if (mtime_ns)
+            *mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+        if (size)
+            *size = (int64_t)st.st_size;
+    }
     if (fread(&hdr, sizeof(hdr), 1, fp) != 1 || hdr.magic != DIR_MAGIC ||
         hdr.version != DIR_VERSION || hdr.count < 0 || hdr.count > 100000) {
         fclose(fp);
@@ -367,7 +417,7 @@ int cache_dir_upsert(const char *fid, const qfile *f)
 
     pthread_mutex_lock(&g_dir_lock);
     memset(&l, 0, sizeof(l));
-    if (dir_get_nolock(fid, &l) == 0) {
+    if (dir_get_nolock(fid, &l, NULL, NULL) == 0) {
         for (i = 0; i < l.count; i++) {
             if (strcmp(l.items[i].name, f->name) == 0) {
                 char *old_thumb = l.items[i].thumb;
