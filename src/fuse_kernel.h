@@ -61,24 +61,6 @@ enum fuse_opcode {
     FUSE_STATX = 52,
 };
 
-/* ---- notify codes（用户态主动通知内核，unique=0）---- */
-enum fuse_notify_code {
-    FUSE_NOTIFY_POLL = 1,
-    FUSE_NOTIFY_INVAL_INODE = 2,
-    FUSE_NOTIFY_INVAL_ENTRY = 3,
-    FUSE_NOTIFY_STORE = 4,
-    FUSE_NOTIFY_RETRIEVE = 5,
-    FUSE_NOTIFY_DELETE = 6,
-};
-
-/* 通知内核某个目录项失效：让内核丢弃 dentry 缓存，下次访问重新 LOOKUP/READDIR。
- * 结构必须与内核 include/uapi/linux/fuse.h 一致。 */
-struct fuse_notify_inval_entry_out {
-    uint64_t parent;      /* 父目录 nodeid */
-    uint64_t namelen;     /* 名字长度，不含 '\0' */
-    /* 后面紧跟 name 字节，按 4 字节对齐 */
-};
-
 /* ---- init flags ---- */
 #define FUSE_ASYNC_READ (1 << 0)
 #define FUSE_POSIX_LOCKS (1 << 1)

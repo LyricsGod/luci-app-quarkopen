@@ -224,7 +224,6 @@ static void reply_ok(uint64_t unique, const void *data, size_t len)
     pthread_mutex_unlock(&g_reply_lock);
 }
 
-
 /* --------------------------------------------------------------- 节点 */
 static node *node_find(uint64_t id)
 {
@@ -270,130 +269,6 @@ static void node_del(uint64_t id)
 }
 
 /* 用 (path, qfile) 生成或复用 nodeid */
-/* -------- FUSE 内核目录缓存失效通知 --------
- * 目录缓存刷新后，内核仍缓存着旧的 dentry（op_opendir 的 FOPEN_KEEP_CACHE
- * 更是明确让内核保留），所以挂载点看不到新加的目录。
- * 通过 FUSE_NOTIFY_INVAL_ENTRY 主动通知内核：某个父目录下名为 name 的
- * 目录项已失效，内核下次访问会重新发 LOOKUP/READDIR。
- * notify 消息 unique 必须为 0，error 字段携带 notify code。 */
-static void notify_inval_entry(uint64_t parent_nodeid, const char *name)
-{
-    struct fuse_out_header oh;
-    struct fuse_notify_inval_entry_out ne;
-    size_t namelen = name ? strlen(name) : 0;
-    size_t pad = (4 - (namelen % 4)) % 4;
-    struct iovec iov[4];
-    int n = 0;
-    char zero[4] = {0, 0, 0, 0};
-
-    if (g_fs.fuse_fd < 0 || !name || !*name)
-        return;
-
-    memset(&oh, 0, sizeof(oh));
-    oh.len = (uint32_t)(sizeof(oh) + sizeof(ne) + namelen + pad);
-    oh.error = FUSE_NOTIFY_INVAL_ENTRY;   /* notify code */
-    oh.unique = 0;                        /* notify 必须为 0 */
-    iov[n].iov_base = &oh; iov[n].iov_len = sizeof(oh); n++;
-    memset(&ne, 0, sizeof(ne));
-    ne.parent = parent_nodeid;
-    ne.namelen = namelen;
-    iov[n].iov_base = &ne; iov[n].iov_len = sizeof(ne); n++;
-    iov[n].iov_base = (void *)name; iov[n].iov_len = namelen; n++;
-    if (pad) { iov[n].iov_base = zero; iov[n].iov_len = pad; n++; }
-
-    pthread_mutex_lock(&g_reply_lock);
-    if (writev(g_fs.fuse_fd, iov, n) < 0)
-        LOGD("notify inval_entry 失败: %s", strerror(errno));
-    pthread_mutex_unlock(&g_reply_lock);
-}
-
-/* 刷新某个 fid 对应的目录后调用：通知内核该目录的 dentry 失效。
- * 通过 fid 反查节点，再对其父目录发 INVAL_ENTRY。 */
-static void notify_dir_changed_by_fid(const char *fid)
-{
-    node *n;
-    char parent_path[MAX_PATH];
-    char *slash;
-    node *pn;
-    const char *name;
-
-    if (!fid || !*fid)
-        fid = "0";
-    for (n = g_fs.nodes; n; n = n->next)
-        if (strcmp(n->fid, fid) == 0)
-            break;
-    if (!n || n->id == FUSE_ROOT_ID)
-        return;
-
-    LOGD("notify 匹配节点: fid=%s path=[%s]", fid, n->path);
-    snprintf(parent_path, sizeof(parent_path), "%s", n->path);
-    slash = strrchr(parent_path, '/');
-    if (!slash || !slash[1])
-        return;
-    /* 先把名字拷到独立 buffer，再改 parent_path——避免两者共享栈内存 */
-    {
-        static char namebuf[MAX_NAME];
-        snprintf(namebuf, sizeof(namebuf), "%s", slash + 1);
-        name = namebuf;
-    }
-    *slash = '\0';
-    if (!*parent_path)
-        snprintf(parent_path, sizeof(parent_path), "/");
-
-    /* 找父目录 node；根目录固定 FUSE_ROOT_ID */
-    pn = NULL;
-    if (strcmp(parent_path, "/") == 0)
-        pn = node_find(FUSE_ROOT_ID);
-    else
-        for (pn = g_fs.nodes; pn; pn = pn->next)
-            if (strcmp(pn->path, parent_path) == 0)
-                break;
-    if (!pn)
-        return;
-
-    notify_inval_entry(pn->id, name);
-    LOGD("目录变更通知: parent=%llu name=%s", (unsigned long long)pn->id, name);
-}
-
-/* cache.c 目录刷新后回调 */
-static void on_dir_cache_changed(const char *fid)
-{
-    notify_dir_changed_by_fid(fid);
-}
-
-/* 监控独立进程（rebuild）写下的 dirty 标记文件，补发内核 dentry 失效通知。
- * rebuild 在独立进程运行，没有 FUSE fd 也没注册回调，只能靠文件传递变更。 */
-static pthread_t g_notify_tid;
-static int g_notify_run = 0;
-static void *notify_monitor(void *arg)
-{
-    (void)arg;
-    while (g_notify_run) {
-        char dirty[512];
-        FILE *fp;
-        char fid[QF_FID_MAX];
-        int had = 0;
-
-        snprintf(dirty, sizeof(dirty), "%s/.dirty_fids", g_fs.cfg->cache_dir);
-        fp = fopen(dirty, "r");
-        if (fp) {
-            while (fgets(fid, sizeof(fid), fp)) {
-                size_t l = strlen(fid);
-                while (l && (fid[l-1] == '\n' || fid[l-1] == '\r')) fid[--l] = '\0';
-                if (l) {
-                    notify_dir_changed_by_fid(fid);
-                    had = 1;
-                }
-            }
-            fclose(fp);
-            unlink(dirty);   /* 处理完删除，避免重复通知 */
-        }
-        (void)had;
-        sleep_ms(1000);      /* 每秒检查一次 */
-    }
-    return NULL;
-}
-
 static uint64_t node_get_or_create(const char *path, const qfile *f)
 {
     node *n;
@@ -2002,8 +1877,6 @@ int qm_fs_run(const qm_config *cfg, qquark *q)
             mem_ttl_sec = cfg->cache_ttl;   /* 磁盘 TTL=0 时退回 cache_ttl */
         quark_cache_config(mem_ttl_sec, cfg->dir_cache_size);
     }
-    /* 目录缓存刷新后通知内核 dentry 失效 */
-    cache_set_dir_changed_cb(on_dir_cache_changed);
 
     mkdir_p(cfg->mountpoint, 0755);
 
@@ -2084,14 +1957,6 @@ main_loop:
     } else {
         LOGI("顺序预读已关闭（prefetch_blocks=%d）", g_fs.cfg->prefetch_blocks);
     }
-    /* 启动目录变更通知监控线程（处理独立进程 rebuild 的变更） */
-    if (cache_available()) {
-        g_notify_run = 1;
-        if (pthread_create(&g_notify_tid, NULL, notify_monitor, NULL) != 0) {
-            LOGE("目录通知监控线程创建失败");
-            g_notify_run = 0;
-        }
-    }
 
     buf = (char *)malloc(bufsize);
     if (!buf) {
@@ -2145,11 +2010,6 @@ main_loop:
         }
     }
 
-    if (g_notify_run) {
-        g_notify_run = 0;
-        /* 线程可能正在 sleep_ms(1000)，join 会等它醒来退出 */
-        pthread_join(g_notify_tid, NULL);
-    }
     prefetch_stop();
     pool_stop();
     free(buf);
