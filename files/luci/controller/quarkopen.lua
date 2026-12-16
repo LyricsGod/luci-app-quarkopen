@@ -316,6 +316,8 @@ function index()
 
 	entry({"admin", "nas", "quarkopen", "status"},
 		call("action_status"), _("运行状态"), 10).leaf = true
+	entry({"admin", "nas", "quarkopen", "status_json"},
+		call("action_status_json")).leaf = true
 	entry({"admin", "nas", "quarkopen", "config"},
 		cbi("quarkopen"), _("配置"), 20).leaf = true
 	entry({"admin", "nas", "quarkopen", "logview"},
@@ -343,6 +345,26 @@ end
 function action_status()
 	flash_sweep()
 	luci.template.render("quarkopen/status", collect())
+end
+
+-- 状态 JSON：供状态页 XHR.poll 定时拉取，只回传自动刷新需要的字段。
+-- 仿 KSpeeder 的 status 接口模式（luci-app-istoreenhance）。
+function action_status_json()
+	local d = collect()
+	local out = {
+		mounted        = d.mounted,
+		pid            = d.pid,
+		alive          = d.alive,
+		runtime        = d.runtime,
+		mem            = d.mem,
+		entrycount     = d.entrycount,
+		cache_used_mb  = d.cache_used_mb,
+		rebuild_running= d.rebuild_running,
+		rebuild_done   = d.rebuild_done
+	}
+	http.prepare_content("application/json; charset=utf-8")
+	local jsonc = require("luci.jsonc")
+	http.write(jsonc.stringify(out))
 end
 
 function action_mount()

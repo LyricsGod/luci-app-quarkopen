@@ -110,6 +110,44 @@
 		f.action = url;
 		f.submit();
 	}
+
+	// 自动刷新：仿 KSpeeder 用 LuCI 的 XHR.poll 定时拉状态 JSON，
+	// 只更新变化的字段，不重载整页——不打断输入/下拉/确认弹层，无闪烁。
+	var qm_auto_on = true;
+	var qm_last_sig = '';
+	function qm_fmt(v) { return (v === undefined || v === null || v === '') ? '-' : String(v); }
+	function qm_poll_status(x, st) {
+		if (!st || !qm_auto_on) return;
+		var sig = [st.mounted, st.pid, st.runtime, st.entrycount, st.cache_used_mb,
+		           st.rebuild_running, st.rebuild_done].join('|');
+		if (sig === qm_last_sig) return;   // 无变化，不重绘
+		qm_last_sig = sig;
+
+		var m = document.getElementById('qm_mount_state');
+		if (m) m.innerHTML = st.mounted
+			? '<span class="qm-ok">● <%:已挂载%></span>'
+			: '<span class="qm-bad">● <%:未挂载%></span>';
+		var e = document.getElementById('qm_entrycount');
+		if (e) e.textContent = qm_fmt(st.entrycount) + ' <%:项%>';
+		var pr = document.getElementById('qm_proc');
+		if (pr) pr.textContent = (st.alive ? '<%:运行中%>' : '<%:已退出%>') + ' · <%:已运行%> ' + qm_fmt(st.runtime) + ' · <%:内存%> ' + qm_fmt(st.mem);
+		var cu = document.getElementById('qm_cache_used');
+		if (cu) cu.textContent = qm_fmt(st.cache_used_mb) + ' MB';
+		var t = document.getElementById('qm_poll_time');
+		if (t) t.textContent = new Date().toLocaleTimeString();
+	}
+	function qm_auto_toggle(btn) {
+		qm_auto_on = !qm_auto_on;
+		btn.value = qm_auto_on ? '<%:暂停自动刷新%>' : '<%:恢复自动刷新%>';
+		var hint = document.getElementById('qm_auto_hint');
+		if (hint) hint.textContent = qm_auto_on ? '<%:每 5 秒自动刷新%>' : '<%:自动刷新已暂停%>';
+	}
+	window.addEventListener('load', function() {
+		XHR.poll(5, '<%=url("admin/nas/quarkopen/status_json")%>', null, qm_poll_status);
+		var btn = document.getElementById('qm_auto_btn');
+		if (btn) btn.onclick = function() { qm_auto_toggle(this); };
+	});
+
 //]]></script>
 
 <form id="qm_form" method="post">
@@ -119,12 +157,15 @@
 <input type="hidden" id="qm_f_path" name="path" value="" />
 
 <fieldset class="cbi-section">
-	<h3><%:运行状态%></h3>
+	<h3><%:运行状态%> <span style="font-size:12px;font-weight:normal;color:#8898aa">
+		<span id="qm_auto_hint"><%:每 5 秒自动刷新%></span> · 最近 <span id="qm_poll_time">-</span>
+		<input type="button" class="cbi-button" id="qm_auto_btn" style="margin-left:8px;padding:2px 8px;font-size:12px" value="<%:暂停自动刷新%>" />
+	</span></h3>
 	<div class="qm-body">
 
 		<div class="qm-row">
 			<div class="qm-label"><%:挂载状态%></div>
-			<div class="qm-value">
+			<div class="qm-value" id="qm_mount_state">
 				<% if mounted then %>
 					<span class="qm-ok">● <%:已挂载%></span>
 					<span class="qm-sub" style="display:inline">
@@ -140,9 +181,9 @@
 			<div class="qm-label"><%:挂载点%></div>
 			<div class="qm-value">
 				<code><%=pcdata(mountpoint)%></code>
-				<% if entrycount and entrycount ~= "" and entrycount ~= "0" then %>
-					<span class="qm-sub" style="display:inline"><%=pcdata(entrycount)%> <%:项%></span>
-				<% end %>
+				<span class="qm-sub" style="display:inline" id="qm_entrycount">
+					<% if entrycount and entrycount ~= "" and entrycount ~= "0" then %><%=pcdata(entrycount)%> <%:项%><% end %>
+				</span>
 			</div>
 		</div>
 
@@ -165,7 +206,7 @@
 
 		<div class="qm-row">
 			<div class="qm-label"><%:进程%></div>
-			<div class="qm-value">
+			<div class="qm-value" id="qm_proc">
 				<% if pid and pid ~= "" then %>
 					PID <code><%=pcdata(pid)%></code>
 					<% if alive then %><%:运行中%><% else %><%:已退出%><% end %>
@@ -274,7 +315,7 @@
 		<div class="qm-row">
 			<div class="qm-label"><%:当前占用%></div>
 			<div class="qm-value">
-				<%=pcdata(cache_used_mb)%> MB
+				<span id="qm_cache_used"><%=pcdata(cache_used_mb)%> MB</span>
 				<% if cache_max_mb and cache_max_mb ~= "0" then %>
 					<span class="qm-sub" style="display:inline">/ <%=pcdata(cache_max_mb)%> MB <%:上限%></span>
 				<% end %>
