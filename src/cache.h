@@ -44,6 +44,9 @@ void cache_dir_put(const char *fid, const qfile_list *list);
  * 返回 0 表示已更新，-1 表示未命中缓存或未启用。 */
 int cache_dir_upsert(const char *fid, const qfile *f);
 
+/* 目录缓存变更回调：fs 层注册，用于通知内核 dentry 失效 */
+void cache_set_dir_changed_cb(void (*cb)(const char *fid));
+
 /* 让某个目录缓存失效；fid 为 NULL 时全部失效 */
 void cache_dir_invalidate(const char *fid);
 

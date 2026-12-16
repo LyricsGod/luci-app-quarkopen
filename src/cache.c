@@ -55,6 +55,10 @@ static struct {
 /* 目录缓存文件的读写锁：FUSE 线程池并发访问，且 upsert 需要读-改-写原子 */
 static pthread_mutex_t g_dir_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* 目录缓存变更回调（fs 层注册，通知内核 dentry 失效） */
+static void (*g_dir_changed_cb)(const char *fid) = NULL;
+void cache_set_dir_changed_cb(void (*cb)(const char *fid)) { g_dir_changed_cb = cb; }
+
 static int dir_get_nolock(const char *fid, qfile_list *list);
 static void dir_put_nolock(const char *fid, const qfile_list *list);
 
@@ -349,6 +353,20 @@ void cache_dir_put(const char *fid, const qfile_list *list)
     /* 磁盘刷新后同步内存：内存优先链路下，不同步会导致刷新不生效。
      * 放在 g_dir_lock 外调用，避免与 quark.c 的 g_cache_lock 形成锁嵌套。 */
     quark_cache_replace(fid, list);
+    /* 通知 FUSE 内核该目录 dentry 失效，否则挂载点仍显示旧列表。
+     * rebuild 跑在独立进程（没有 FUSE fd），回调可能为 NULL；此时把
+     * 变更的 fid 写入标记文件，由主 FUSE 进程的监控线程读取后发 notify。 */
+    if (g_dir_changed_cb) {
+        g_dir_changed_cb(fid);
+    } else {
+        char dirty[512];
+        snprintf(dirty, sizeof(dirty), "%s/../.dirty_fids", C.dirs);
+        FILE *df = fopen(dirty, "a");
+        if (df) {
+            fprintf(df, "%s\n", fid ? fid : "0");
+            fclose(df);
+        }
+    }
 }
 
 /* 单个条目写入目录缓存：读出现有列表，按名字替换或追加，再原子写回。
