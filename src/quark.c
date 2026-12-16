@@ -735,6 +735,8 @@ static int list_cached(qquark *q, const char *fid, qfile_list *out, char *err, s
     int stale = 0;
     int i;
 
+    memset(out, 0, sizeof(*out));
+
     /* 第一级：内存缓存 */
     pthread_mutex_lock(&g_cache_lock);
     {
@@ -869,6 +871,7 @@ int quark_find(qquark *q, const char *parent_fid, const char *name, qfile *out,
     qfile_list l;
     int i, found = 0;
 
+    memset(&l, 0, sizeof(l));
     if (list_cached(q, parent_fid && *parent_fid ? parent_fid : "0", &l, err, errcap) != 0)
         return -1;
     for (i = 0; i < l.count; i++) {

@@ -306,6 +306,12 @@ static int dir_get_nolock(const char *fid, qfile_list *list,
         *mtime_ns = 0;
     if (size)
         *size = 0;
+    if (!list)
+        return -1;
+    /* 无论后续从哪条失败路径返回，调用方拿到的都是合法的空列表。
+     * 之前 memset 放在 TTL 检查之后，文件不存在/头损坏/过期时直接返回，
+     * 调用方若没初始化 qfile_list，接着 free 的就是栈上的垃圾指针（段错误）。 */
+    memset(list, 0, sizeof(*list));
 
     if (!C.enabled || !C.persist_dir)
         return -1;
@@ -341,7 +347,6 @@ static int dir_get_nolock(const char *fid, qfile_list *list,
         }
     }
 
-    memset(list, 0, sizeof(*list));
     for (i = 0; i < hdr.count; i++) {
         dir_rec_hdr rh;
         qfile *dst;
