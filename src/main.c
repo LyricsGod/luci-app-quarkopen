@@ -35,6 +35,14 @@
 #define QM_VERSION "1.0.0"
 #endif
 #define QM_PIDFILE "/var/run/quarkopen.pid"
+
+/* pidfile 路径。默认 /var/run/quarkopen.pid；测试/多实例可用 QM_PIDFILE 覆盖，
+ * 否则沙箱里的测试实例退出时会 unlink 掉正在运行的守护进程的 pidfile。 */
+static const char *pidfile_path(void)
+{
+    const char *p = getenv("QM_PIDFILE");
+    return (p && *p) ? p : QM_PIDFILE;
+}
 /* statfs().f_type == 0x65735546 即说明该路径是一个 FUSE 挂载点 */
 #ifndef FUSE_SUPER_MAGIC
 #define FUSE_SUPER_MAGIC 0x65735546
@@ -327,6 +335,12 @@ typedef struct {
     long long total;
 } dl_ctx;
 
+/* get 命令的分块大小。整文件 GET（不带 Range，或开放式 Range: bytes=0-）
+ * 会被 CDN 限速到 ~0.1MB/s，只有带明确范围的 Range 请求才能跑满带宽，
+ * 所以这里按块请求（与 FUSE 读路径一致）。块大一些可以摊薄每个请求的固定开销：
+ * 实测同一文件 8MB 块 16MB/s、32MB 块 34MB/s、64MB 块 43MB/s。 */
+#define QM_GET_CHUNK (64 * 1024 * 1024)
+
 static size_t dl_write_cb(char *data, size_t size, size_t nmemb, void *user)
 {
     dl_ctx *c = (dl_ctx *)user;
@@ -354,6 +368,9 @@ static int cmd_get(const char *remote, const char *local)
     int fd;
     char hdrs[1024];
     dl_ctx ctx;
+    int64_t off = 0;
+    int attempt = 0;
+    int link_refreshed = 0;
 
     if (!q) {
         fprintf(stderr, "内存不足\n");
@@ -395,31 +412,75 @@ static int cmd_get(const char *remote, const char *local)
     ctx.fd = fd;
     ctx.got = 0;
     ctx.total = f.size;
-    snprintf(hdrs, sizeof(hdrs), "User-Agent: %s\r\nCookie: %s",
-             g_cfg.user_agent, link.cookie ? link.cookie : "");
 
-    if (http_get_stream(link.url, hdrs, dl_write_cb, &ctx, NULL,
-                        err, sizeof(err)) != 0) {
-        fprintf(stderr, "下载失败: %s\n", err);
-        close(fd);
-        unlink(local);
-        quark_link_free(&link);
-        qfile_free(&f);
-        quark_free(q);
-        return 1;
+    while (off < f.size) {
+        int64_t end = off + QM_GET_CHUNK - 1;
+        long status = 0;
+        int rc;
+
+        if (end >= f.size)
+            end = f.size - 1;
+        snprintf(hdrs, sizeof(hdrs),
+                 "Range: bytes=%lld-%lld\r\nUser-Agent: %s\r\nCookie: %s",
+                 (long long)off, (long long)end,
+                 g_cfg.user_agent, link.cookie ? link.cookie : "");
+        ctx.got = 0;
+        rc = http_get_stream(link.url, hdrs, dl_write_cb, &ctx, &status,
+                             err, sizeof(err));
+        if (rc != 0) {
+            /* 网络抖动：已经写入的部分算数，从新的偏移重试 */
+            off += ctx.got;
+            if (++attempt <= 4) {
+                sleep_ms(500);
+                continue;
+            }
+            fprintf(stderr, "下载失败: %s\n", err);
+            goto get_fail;
+        }
+        if (status == 401 || status == 403 || status == 416 ||
+            (status != 206 && !(status == 200 && off == 0))) {
+            /* 直链失效或响应不是 Range 应答：丢掉本次写入的数据，重取直链再试 */
+            if (link_refreshed >= 2) {
+                fprintf(stderr, "下载失败: HTTP %ld\n", status);
+                goto get_fail;
+            }
+            link_refreshed++;
+            ftruncate(fd, (off_t)off);
+            lseek(fd, (off_t)off, SEEK_SET);
+            quark_link_free(&link);
+            if (quark_download_link(q, f.fid, &link, err, sizeof(err)) != 0) {
+                fprintf(stderr, "取直链失败: %s\n", err);
+                goto get_fail;
+            }
+            continue;
+        }
+        if (ctx.got == 0) {
+            fprintf(stderr, "下载失败: 服务端返回 0 字节（偏移 %lld）\n", (long long)off);
+            goto get_fail;
+        }
+        off += ctx.got;
+        attempt = 0;
     }
     close(fd);
-    printf("已保存 %s (%lld 字节)\n", local, ctx.got);
+    printf("已保存 %s (%lld 字节)\n", local, (long long)off);
     quark_link_free(&link);
     qfile_free(&f);
     quark_free(q);
     return 0;
+
+get_fail:
+    close(fd);
+    unlink(local);
+    quark_link_free(&link);
+    qfile_free(&f);
+    quark_free(q);
+    return 1;
 }
 
 /* ------------------------------------------------------------ 挂载 */
 static pid_t read_pidfile(void)
 {
-    FILE *fp = fopen(QM_PIDFILE, "r");
+    FILE *fp = fopen(pidfile_path(), "r");
     long pid;
     if (!fp)
         return 0;
@@ -431,7 +492,7 @@ static pid_t read_pidfile(void)
 
 static int write_pidfile(void)
 {
-    FILE *fp = fopen(QM_PIDFILE, "w");
+    FILE *fp = fopen(pidfile_path(), "w");
     if (!fp)
         return -1;
     fprintf(fp, "%d\n", (int)getpid());
@@ -534,7 +595,7 @@ static int do_mount_foreground(void)
 
     write_pidfile();
     rc = qm_fs_run(&g_cfg, q, &g_stop);
-    unlink(QM_PIDFILE);
+    unlink(pidfile_path());
     cache_shutdown();
     save_token_state(q);
     quark_free(q);
@@ -657,7 +718,7 @@ static int cmd_stop(void)
         if (!pid_is_quarkopen(pid)) {
             /* 守护进程已崩溃退出、pid 被别的进程复用：只清 pidfile，绝不能 kill */
             printf("pid=%d 不是 quarkopen 进程（可能已崩溃退出），只清理 pidfile\n", (int)pid);
-            unlink(QM_PIDFILE);
+            unlink(pidfile_path());
             return 0;
         }
         /* 卸载成功的话守护进程会自己退出；SIGTERM 让它走正常清理流程
@@ -673,7 +734,7 @@ static int cmd_stop(void)
             kill(pid, SIGKILL);
             printf("进程未响应 SIGTERM，已强制结束 pid=%d\n", (int)pid);
         }
-        unlink(QM_PIDFILE);
+        unlink(pidfile_path());
         printf("已停止 pid=%d\n", (int)pid);
     }
     return 0;
