@@ -27,6 +27,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -34,10 +35,16 @@
 #define QM_VERSION "1.0.0"
 #endif
 #define QM_PIDFILE "/var/run/quarkopen.pid"
+/* statfs().f_type == 0x65735546 即说明该路径是一个 FUSE 挂载点 */
+#ifndef FUSE_SUPER_MAGIC
+#define FUSE_SUPER_MAGIC 0x65735546
+#endif
 
 static qm_config g_cfg;
 static volatile sig_atomic_t g_stop = 0;
 
+/* 信号处理函数只置标志（async-signal-safe），真正的收尾由 fs.c 主循环看到
+ * g_stop 后退出 qm_fs_run，再回到 do_mount_foreground 做清理。 */
 static void on_signal(int sig)
 {
     (void)sig;
@@ -56,33 +63,128 @@ static void apply_config_to_quark(qquark *q)
     q->use_online_api = g_cfg.use_online_api;
 }
 
+/* JSON 字符串转义：处理 " \ 以及 < 0x20 的控制字符，保证任何内容都输出合法 JSON。
+ * 返回 malloc 字符串，失败返回 NULL。 */
+static char *json_escape(const char *s)
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t n = 0;
+    const unsigned char *p;
+    char *out;
+    char *o;
+
+    if (!s)
+        return xstrdup("");
+    for (p = (const unsigned char *)s; *p; p++) {
+        if (*p == '"' || *p == '\\')
+            n += 2;
+        else if (*p < 0x20)
+            n += 6;                  /* \u00XX */
+        else
+            n += 1;
+    }
+    out = (char *)malloc(n + 1);
+    if (!out)
+        return NULL;
+    o = out;
+    for (p = (const unsigned char *)s; *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            *o++ = '\\';
+            *o++ = (char)*p;
+        } else if (*p < 0x20) {
+            *o++ = '\\';
+            *o++ = 'u';
+            *o++ = '0';
+            *o++ = '0';
+            *o++ = hex[*p >> 4];
+            *o++ = hex[*p & 15];
+        } else {
+            *o++ = (char)*p;
+        }
+    }
+    *o = '\0';
+    return out;
+}
+
 static void save_token_state(qquark *q)
 {
     const char *path = g_cfg.state_file[0] ? g_cfg.state_file : "/etc/quarkopen/state.json";
-    FILE *fp;
+    char tmp[300];
     char dir[256];
     char *slash;
+    char *rt, *at, *aid, *sk, *uid;
+    FILE *fp;
+    int fd;
+    int failed = 0;
 
     if (!q->refresh_token[0] || !q->access_token[0])
         return;
+
+    /* 先转义，保证写出去的 JSON 一定合法（token 里出现 " 或 \ 也不会写坏文件） */
+    rt = json_escape(q->refresh_token);
+    at = json_escape(q->access_token);
+    aid = json_escape(q->app_id);
+    sk = json_escape(q->sign_key);
+    uid = json_escape(q->user_id);
+    if (!rt || !at || !aid || !sk || !uid) {
+        LOGW("内存不足，token 状态未保存");
+        goto out_free;
+    }
+
     snprintf(dir, sizeof(dir), "%s", path);
     slash = strrchr(dir, '/');
     if (slash) {
         *slash = '\0';
         mkdir_p(dir, 0700);
     }
-    fp = fopen(path, "w");
-    if (!fp) {
-        LOGW("无法写入 token 状态 %s: %s", path, strerror(errno));
-        return;
+
+    /* 原子写：先写 path.tmp，fflush + fsync 落盘后 rename 覆盖正式文件。
+     * open 一步到位就是 0600（不再先 0666 再 chmod，没有 chmod 竞态窗口）；
+     * 任何时刻崩溃/断电，正式文件要么是旧的完整内容，要么是新的完整内容。 */
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        LOGW("无法写入 token 状态 %s: %s", tmp, strerror(errno));
+        goto out_free;
     }
-    fprintf(fp,
-            "{\n  \"refresh_token\": \"%s\",\n  \"access_token\": \"%s\",\n"
-            "  \"app_id\": \"%s\",\n  \"sign_key\": \"%s\",\n  \"user_id\": \"%s\"\n}\n",
-            q->refresh_token, q->access_token, q->app_id, q->sign_key, q->user_id);
-    fclose(fp);
-    chmod(path, 0600);
+    /* 复用的旧 tmp 文件权限可能不是 0600；对已持有的 fd 补一次，不存在竞态 */
+    (void)fchmod(fd, 0600);
+    fp = fdopen(fd, "w");
+    if (!fp) {
+        LOGW("fdopen %s 失败: %s", tmp, strerror(errno));
+        close(fd);
+        unlink(tmp);
+        goto out_free;
+    }
+    if (fprintf(fp,
+                "{\n  \"refresh_token\": \"%s\",\n  \"access_token\": \"%s\",\n"
+                "  \"app_id\": \"%s\",\n  \"sign_key\": \"%s\",\n  \"user_id\": \"%s\"\n}\n",
+                rt, at, aid, sk, uid) < 0)
+        failed = 1;
+    if (fflush(fp) != 0)
+        failed = 1;
+    if (fsync(fileno(fp)) != 0)
+        failed = 1;
+    if (fclose(fp) != 0)
+        failed = 1;
+    if (failed) {
+        LOGW("写入 token 状态 %s 失败: %s", tmp, strerror(errno));
+        unlink(tmp);
+        goto out_free;
+    }
+    if (rename(tmp, path) != 0) {
+        LOGW("无法替换 token 状态 %s: %s", path, strerror(errno));
+        unlink(tmp);
+        goto out_free;
+    }
     LOGD("token 已保存到 %s", path);
+
+out_free:
+    free(rt);
+    free(at);
+    free(aid);
+    free(sk);
+    free(uid);
 }
 
 static void load_token_state(qquark *q)
@@ -96,30 +198,36 @@ static void load_token_state(qquark *q)
 
     fp = fopen(path, "r");
     if (!fp)
-        return;
+        return;                    /* 没有状态文件是正常情况（首次运行） */
     fseek(fp, 0, SEEK_END);
     len = ftell(fp);
     fseek(fp, 0, SEEK_SET);
     if (len <= 0 || len > 65536) {
+        LOGW("token 状态 %s 大小异常（%ld 字节），忽略", path, len);
         fclose(fp);
         return;
     }
     buf = (char *)malloc((size_t)len + 1);
     if (!buf) {
+        LOGW("内存不足，无法读取 token 状态 %s", path);
         fclose(fp);
         return;
     }
     if (fread(buf, 1, (size_t)len, fp) != (size_t)len) {
+        LOGW("读取 token 状态 %s 失败", path);
         free(buf);
         fclose(fp);
         return;
     }
     buf[len] = '\0';
     fclose(fp);
+    err[0] = '\0';
     jv = json_parse(buf, (size_t)len, err, sizeof(err));
     free(buf);
-    if (!jv)
+    if (!jv) {
+        LOGW("token 状态 %s 解析失败: %s", path, err[0] ? err : "未知错误");
         return;
+    }
     {
         const char *rt = json_str(json_get(jv, "refresh_token"));
         const char *at = json_str(json_get(jv, "access_token"));
@@ -144,6 +252,10 @@ static int cmd_check(void)
     char err[512];
     int rc;
 
+    if (!q) {
+        fprintf(stderr, "内存不足\n");
+        return 1;
+    }
     apply_config_to_quark(q);
     load_token_state(q);
     rc = quark_init(q, err, sizeof(err));
@@ -166,6 +278,10 @@ static int cmd_ls(const char *path)
     qfile f;
     int i;
 
+    if (!q) {
+        fprintf(stderr, "内存不足\n");
+        return 1;
+    }
     apply_config_to_quark(q);
     load_token_state(q);
     if (quark_init(q, err, sizeof(err)) != 0) {
@@ -239,6 +355,10 @@ static int cmd_get(const char *remote, const char *local)
     char hdrs[1024];
     dl_ctx ctx;
 
+    if (!q) {
+        fprintf(stderr, "内存不足\n");
+        return 1;
+    }
     apply_config_to_quark(q);
     load_token_state(q);
     if (quark_init(q, err, sizeof(err)) != 0) {
@@ -319,45 +439,68 @@ static int write_pidfile(void)
     return 0;
 }
 
-/* /proc/mounts 每行格式：
- *     设备名  挂载点  文件系统类型  选项  0 0
- * 必须取第二个字段做比较——取第一个字段会把设备名当成挂载点，
- * 结果永远判成"未挂载"（daemon 误报超时、stop 卸载不掉）。
- */
+/* 是否是一个「活的」FUSE 挂载点。
+ * 用 statfs() + FUSE_SUPER_MAGIC 判断，比解析 /proc/mounts 可靠：挂载点里的空格、
+ * \040 转义、尾斜杠都不用自己处理（原来按空格切字段，遇到带空格的挂载点会判错）。
+ * statfs 失败（ENOENT=目录不存在、ENOTCONN=守护进程没了的残留挂载）一律算未挂载；
+ * 残留的死挂载由 is_dead_fuse() 单独识别并清理。 */
 static int is_mounted(const char *mp)
 {
-    FILE *fp;
-    char line[2048];
-    int found = 0;
-    size_t mplen;
+    struct statfs st;
 
     if (!mp || !*mp)
         return 0;
-    fp = fopen("/proc/mounts", "r");
-    if (!fp)
+    if (statfs(mp, &st) != 0)
         return 0;
-    mplen = strlen(mp);
-    while (fgets(line, sizeof(line), fp)) {
-        char *dev = line;
-        char *mnt = strchr(dev, ' ');
-        if (!mnt)
-            continue;
-        mnt++;
-        /* 挂载点字段以空格结束 */
-        {
-            char *end = strchr(mnt, ' ');
-            size_t len;
-            if (!end)
-                continue;
-            len = (size_t)(end - mnt);
-            if (len == mplen && strncmp(mnt, mp, mplen) == 0) {
-                found = 1;
-                break;
-            }
+    return (unsigned long)st.f_type == (unsigned long)FUSE_SUPER_MAGIC;
+}
+
+/* 无主 FUSE：内核里的挂载记录还在，但守护进程已经没了，stat() 会报 ENOTCONN（或 EIO）。
+ * 这种残留挂载会让 is_mounted()（statfs 失败）判成"未挂载"，但直接 mount 会被 EBUSY
+ * 拒绝而启动不了，必须先 umount2(MNT_DETACH) 摘掉。 */
+static int is_dead_fuse(const char *mp)
+{
+    struct stat st;
+
+    if (!mp || !*mp)
+        return 0;
+    if (stat(mp, &st) == 0)
+        return 0;
+    return errno == ENOTCONN || errno == EIO;
+}
+
+/* pidfile 归属校验：读 /proc/<pid>/cmdline，必须含 quarkopen 才认为是我们的守护进程。
+ * 守护进程崩溃后 pidfile 会残留，pid 被复用时盲 kill 会打到无关进程上。
+ * 读不到（进程已退出 / 僵尸）或不含 quarkopen 一律返回 0（调用方只清 pidfile，不 kill）。 */
+static int pid_is_quarkopen(pid_t pid)
+{
+    char path[64];
+    char buf[512];
+    ssize_t n;
+    ssize_t i;
+    ssize_t start = 0;
+    int fd;
+
+    if (pid <= 0)
+        return 0;
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    buf[n] = '\0';
+    /* cmdline 用 \0 分隔各参数，逐段按 C 字符串找 quarkopen */
+    for (i = 0; i <= n; i++) {
+        if (i == n || buf[i] == '\0') {
+            if (i > start && strstr(buf + start, "quarkopen") != NULL)
+                return 1;
+            start = i + 1;
         }
     }
-    fclose(fp);
-    return found;
+    return 0;
 }
 
 static int do_mount_foreground(void)
@@ -367,6 +510,10 @@ static int do_mount_foreground(void)
     int rc;
 
     q = quark_new();
+    if (!q) {
+        LOGE("内存不足");
+        return 1;
+    }
     apply_config_to_quark(q);
     load_token_state(q);
     if (quark_init(q, err, sizeof(err)) != 0) {
@@ -386,7 +533,7 @@ static int do_mount_foreground(void)
         cache_start_poller(q);
 
     write_pidfile();
-    rc = qm_fs_run(&g_cfg, q);
+    rc = qm_fs_run(&g_cfg, q, &g_stop);
     unlink(QM_PIDFILE);
     cache_shutdown();
     save_token_state(q);
@@ -394,14 +541,34 @@ static int do_mount_foreground(void)
     return rc == 0 ? 0 : 1;
 }
 
-static int cmd_run(int background)
+/* 挂载前把残留的无主 FUSE 摘掉，否则 mount() 会 EBUSY 起不来。
+ * 返回 0=可以继续挂载，1=有活着的挂载或摘不掉，调用方应报错退出。 */
+static int clear_stale_mount(const char *mp)
 {
-    if (!is_mounted(g_cfg.mountpoint)) {
-        /* 无需先建挂载点，qm_fs_run 会建 */
+    if (is_mounted(mp)) {
+        /* 已挂载：再探测是不是守护进程已经没了的死挂载 */
+        if (!is_dead_fuse(mp)) {
+            fprintf(stderr, "%s 已挂载，先 quarkopen stop\n", mp);
+            return 1;
+        }
+        LOGW("%s 是无主 FUSE 残留挂载，自动 umount2(MNT_DETACH)", mp);
+    } else if (is_dead_fuse(mp)) {
+        /* statfs 失败（ENOTCONN）时 is_mounted 会判成"未挂载"，但内核里的挂载记录还在 */
+        LOGW("%s 残留无主 FUSE 挂载，自动 umount2(MNT_DETACH)", mp);
     } else {
-        fprintf(stderr, "%s 已挂载，先 quarkopen stop\n", g_cfg.mountpoint);
+        return 0;                   /* 真的没挂载：无需先建挂载点，qm_fs_run 会建 */
+    }
+    if (umount2(mp, MNT_DETACH) != 0) {
+        fprintf(stderr, "自动卸载残留挂载 %s 失败: %s\n", mp, strerror(errno));
         return 1;
     }
+    return 0;
+}
+
+static int cmd_run(int background)
+{
+    if (clear_stale_mount(g_cfg.mountpoint) != 0)
+        return 1;
 
     if (!background)
         return do_mount_foreground();
@@ -414,23 +581,37 @@ static int cmd_run(int background)
         }
         if (pid > 0) {
             /* 等子进程把挂载做完。
-             * 注意 /proc/mounts 里挂载点的记录可能比 mount() 稍晚可见，
-             * 而且从父进程读 /proc/mounts 有缓存；这里放宽到 30 秒，
-             * 并额外用子进程是否存活 + 挂载点能否 stat 双条件判定。 */
+             * 判断子进程是否已退出必须用 waitpid：子进程退出后是僵尸，
+             * kill(pid, 0) 对僵尸仍然返回 0，挂载失败时会白等满 30 秒。 */
             int i;
+            int status = 0;
             for (i = 0; i < 300; i++) {
                 if (is_mounted(g_cfg.mountpoint)) {
                     printf("已挂载 %s (pid=%d)\n", g_cfg.mountpoint, (int)pid);
-                    return 0;
+                    return 0;         /* 成功：子进程继续跑，不能 waitpid 掉它 */
                 }
-                /* 子进程已经退出说明挂载失败，不用再等 */
-                if (kill(pid, 0) != 0)
-                    break;
+                /* 子进程已经退出说明挂载失败，不用再等（waitpid 顺带回收僵尸） */
+                if (waitpid(pid, &status, WNOHANG) > 0) {
+                    printf("挂载失败（子进程退出码 %d），检查日志 %s\n",
+                           WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                           g_cfg.log_file[0] ? g_cfg.log_file : "/var/log/quarkopen.log");
+                    return 1;
+                }
                 sleep_ms(100);
             }
             if (is_mounted(g_cfg.mountpoint)) {
                 printf("已挂载 %s (pid=%d)\n", g_cfg.mountpoint, (int)pid);
                 return 0;
+            }
+            /* 超时：子进程可能还在登录/初始化。先非阻塞回收，已经退出就收掉；
+             * 还活着再等 5 秒，仍不退出就报错返回——父进程退出后子进程由 init 接管，
+             * 不做无界阻塞的 waitpid(pid, &status, 0)，免得 quarkopen daemon 卡死。 */
+            if (waitpid(pid, &status, WNOHANG) == 0) {
+                for (i = 0; i < 50; i++) {
+                    if (waitpid(pid, &status, WNOHANG) > 0)
+                        break;
+                    sleep_ms(100);
+                }
             }
             printf("挂载失败，检查日志 %s\n",
                    g_cfg.log_file[0] ? g_cfg.log_file : "/var/log/quarkopen.log");
@@ -463,18 +644,35 @@ static int cmd_stop(void)
             LOGW("umount %s: %s", g_cfg.mountpoint, strerror(errno));
         else
             printf("已卸载 %s\n", g_cfg.mountpoint);
+    } else if (is_dead_fuse(g_cfg.mountpoint)) {
+        /* 守护进程崩了留下的残留挂载：statfs 已经失败，但内核里的挂载记录还在 */
+        if (umount2(g_cfg.mountpoint, MNT_DETACH) == 0)
+            printf("已清理残留挂载 %s\n", g_cfg.mountpoint);
+        else
+            LOGW("清理残留挂载 %s: %s", g_cfg.mountpoint, strerror(errno));
     } else {
         printf("%s 未挂载\n", g_cfg.mountpoint);
     }
     if (pid > 0) {
+        if (!pid_is_quarkopen(pid)) {
+            /* 守护进程已崩溃退出、pid 被别的进程复用：只清 pidfile，绝不能 kill */
+            printf("pid=%d 不是 quarkopen 进程（可能已崩溃退出），只清理 pidfile\n", (int)pid);
+            unlink(QM_PIDFILE);
+            return 0;
+        }
+        /* 卸载成功的话守护进程会自己退出；SIGTERM 让它走正常清理流程
+         * （cache_shutdown / 落盘 token / 删 pidfile），不再依赖 SIGKILL。 */
         kill(pid, SIGTERM);
         for (i = 0; i < 50; i++) {
             if (kill(pid, 0) != 0)
                 break;
             sleep_ms(100);
         }
-        if (kill(pid, 0) == 0)
+        if (kill(pid, 0) == 0 && pid_is_quarkopen(pid)) {
+            /* 5 秒兜底：发 SIGKILL 前再校验一次归属，避免这 5 秒里 pid 被复用 */
             kill(pid, SIGKILL);
+            printf("进程未响应 SIGTERM，已强制结束 pid=%d\n", (int)pid);
+        }
         unlink(QM_PIDFILE);
         printf("已停止 pid=%d\n", (int)pid);
     }
@@ -506,7 +704,7 @@ static void usage(const char *prog)
     printf("  ls [路径]           直接列目录（默认 /）\n");
     printf("  get <远端> <本地>   直接下载文件\n");
     printf("  cacheinfo           查看缓存占用\n");
-    printf("  cachepurge          清空缓存\n");
+    printf("  cachepurge [all|blocks|dirs]  清空缓存（默认 all；blocks=只释放文件块缓存，dirs=只清目录缓存）\n");
     printf("  cacherefresh        重建全盘目录缓存（递归遍历所有目录）\n");
     printf("  cachestatus         查看重建进度/结果\n");
     printf("  refreshlayers [层数] [路径]   按层级刷新（默认 2 层，根目录）\n");
@@ -589,13 +787,25 @@ int main(int argc, char **argv)
     }
     if (strcmp(cmd, "cachepurge") == 0) {
         int64_t freed;
+        const char *what = argc > 2 ? argv[2] : "all";
         cache_init(&g_cfg);
         if (!cache_available()) {
             printf("缓存未启用\n");
             return 1;
         }
-        freed = cache_purge();
-        printf("已清空缓存，释放 %.1f MB\n", (double)freed / 1048576.0);
+        if (strcmp(what, "blocks") == 0) {
+            freed = cache_purge_blocks();
+            printf("已释放文件块缓存 %.1f MB（目录缓存保留）\n", (double)freed / 1048576.0);
+        } else if (strcmp(what, "dirs") == 0) {
+            freed = cache_purge_dirs();
+            printf("已清空目录缓存 %.1f MB（文件块缓存保留）\n", (double)freed / 1048576.0);
+        } else if (strcmp(what, "all") == 0) {
+            freed = cache_purge();
+            printf("已清空缓存，释放 %.1f MB\n", (double)freed / 1048576.0);
+        } else {
+            fprintf(stderr, "用法: %s cachepurge [all|blocks|dirs]\n", argv[0]);
+            return 1;
+        }
         return 0;
     }
     if (strcmp(cmd, "cacherefresh") == 0) {
@@ -609,6 +819,10 @@ int main(int argc, char **argv)
             return 1;
         }
         q = quark_new();
+        if (!q) {
+            fprintf(stderr, "内存不足\n");
+            return 1;
+        }
         apply_config_to_quark(q);
         load_token_state(q);
         if (quark_init(q, err, sizeof(err)) != 0) {
@@ -656,6 +870,10 @@ int main(int argc, char **argv)
             return 1;
         }
         q = quark_new();
+        if (!q) {
+            fprintf(stderr, "内存不足\n");
+            return 1;
+        }
         apply_config_to_quark(q);
         load_token_state(q);
         if (quark_init(q, err, sizeof(err)) != 0) {
@@ -716,6 +934,10 @@ int main(int argc, char **argv)
             return 1;
         }
         q = quark_new();
+        if (!q) {
+            fprintf(stderr, "内存不足\n");
+            return 1;
+        }
         apply_config_to_quark(q);
         load_token_state(q);
         if (quark_init(q, err, sizeof(err)) != 0) {
@@ -732,15 +954,33 @@ int main(int argc, char **argv)
             int rc;
 
             snprintf(raw, sizeof(raw), "%s", g_cfg.refresh_paths[i]);
-            /* 格式： "<路径> <层数>"，层数可省 */
+            /* 格式： "<路径> <层数>"，层数可省。
+             * 只有最后一个空格之后「全是数字」才把它当层数切走，否则整串都是路径
+             * （路径本身可能带空格，例如 "/my files"）。 */
             path = raw;
             str_trim(path);
             layers_str = strrchr(path, ' ');
             if (layers_str) {
-                *layers_str++ = '\0';
-                str_trim(path);
-                if (*layers_str >= '0' && *layers_str <= '9')
-                    layers = atoi(layers_str);
+                char *num = layers_str + 1;
+                char *p2;
+                int all_digits = (*num != '\0');
+                for (p2 = num; *p2; p2++) {
+                    if (*p2 < '0' || *p2 > '9') {
+                        all_digits = 0;
+                        break;
+                    }
+                }
+                if (all_digits) {
+                    long lv;
+                    *layers_str = '\0';
+                    str_trim(path);
+                    lv = strtol(num, NULL, 10);
+                    if (lv < 0)
+                        lv = 0;
+                    if (lv > 65536)
+                        lv = 65536;     /* 防溢出：目录深度不可能这么大 */
+                    layers = (int)lv;
+                }
             }
             if (!*path)
                 continue;

@@ -29,8 +29,31 @@ say() { printf '%s\n' "$*"; }
 
 do_uninstall() {
 	say "== 卸载 quarkopen =="
-	[ -x "$DESTDIR$PREFIX/bin/quarkopen" ] && "$DESTDIR$PREFIX/bin/quarkopen" stop 2>/dev/null || true
-	[ -x "$DESTDIR$ETCDIR/init.d/quarkopen" ] && "$DESTDIR$ETCDIR/init.d/quarkopen" disable 2>/dev/null || true
+	# 必须走 init.d stop：它会让 procd 停止托管（procd_kill）。
+	# 直接 `quarkopen stop` 只杀进程，procd 按 respawn 5 秒内就拉回来，
+	# 而下面又会把 init.d 和二进制删掉——结果就是 procd 拉起一个不存在的程序，
+	# 挂载点残留成无主 FUSE。
+	if [ -x "$DESTDIR$ETCDIR/init.d/quarkopen" ]; then
+		"$DESTDIR$ETCDIR/init.d/quarkopen" stop >/dev/null 2>&1 || true
+		"$DESTDIR$ETCDIR/init.d/quarkopen" disable >/dev/null 2>&1 || true
+	fi
+	# 只在真实系统上（没有 DESTDIR）兜底卸载并等挂载点干净，最多 10 秒
+	if [ -z "$DESTDIR" ] && [ -r /proc/mounts ]; then
+		MP=$(uci -q get quarkopen.quarkopen.mountpoint 2>/dev/null)
+		[ -n "$MP" ] || MP=/mnt/quark
+		if awk -v mp="$MP" '$2==mp{found=1} END{exit !found}' /proc/mounts 2>/dev/null; then
+			umount "$MP" 2>/dev/null || umount -l "$MP" 2>/dev/null || true
+		fi
+		i=0
+		while [ "$i" -lt 20 ]; do
+			awk -v mp="$MP" '$2==mp{found=1} END{exit !found}' /proc/mounts 2>/dev/null || break
+			sleep 0.5 2>/dev/null || sleep 1
+			i=$((i + 1))
+		done
+		if awk -v mp="$MP" '$2==mp{found=1} END{exit !found}' /proc/mounts 2>/dev/null; then
+			say "警告：$MP 仍挂在 /proc/mounts 里，删完文件后请手动 umount -l $MP"
+		fi
+	fi
 	rm -f "$BIN_DST" "$LUA_CTRL_DST" "$LUA_CBI_DST" "$LUA_VIEW_DST" "$LUA_LOGVIEW_DST" \
 	      "$ACL_DST" "$INIT_DST"
 	# 旧版本装过的 menu.d 一并清掉

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 /* ---- curl.h 中的稳定常量（ABI 不变） ---- */
 #define CURLOPT_URL 10002
@@ -20,6 +21,7 @@
 #define CURLOPT_FOLLOWLOCATION 52
 #define CURLOPT_MAXREDIRS 68
 #define CURLOPT_TIMEOUT 13
+#define CURLOPT_TIMEOUT_MS 155
 #define CURLOPT_CONNECTTIMEOUT 78
 #define CURLOPT_HTTPHEADER 10023
 #define CURLOPT_POSTFIELDS 10015
@@ -151,7 +153,7 @@ static size_t header_write(char *data, size_t size, size_t nmemb, void *user)
             ncap *= 2;
         nb = (char *)realloc(s->resp->headers, ncap);
         if (!nb)
-            return n;
+            return 0;   /* 返回 n 会让 curl 以为写成功，继续传；直接中止本次传输 */
         s->resp->headers = nb;
         s->hcap = ncap;
     }
@@ -196,6 +198,7 @@ int http_request(const char *method, const char *url, const char *body, size_t b
     sink_ctx sink;
     http_opts def;
     long status = 0;
+    int have_ct = 0;
 
     if (err && errcap)
         err[0] = '\0';
@@ -243,17 +246,27 @@ int http_request(const char *method, const char *url, const char *body, size_t b
         /* 按 \r\n 拆成 slist */
         char *dup = xstrdup(opts->extra_headers);
         char *save = NULL;
-        char *line = strtok_r(dup, "\r\n", &save);
+        char *line = dup ? strtok_r(dup, "\r\n", &save) : NULL;
         while (line) {
             str_trim(line);
-            if (*line)
+            if (*line) {
                 hdrs = g_curl.slist_append(hdrs, line);
+                if (strncasecmp(line, "content-type:", 13) == 0)
+                    have_ct = 1;
+            }
             line = strtok_r(NULL, "\r\n", &save);
         }
         free(dup);
-        if (hdrs)
-            g_curl.easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
     }
+    /* opts->content_type 以前设置了却没人读；这里真正发出 Content-Type 头。
+     * 调用方自己用 extra_headers 传了 Content-Type 就以它的为准，不重复发。 */
+    if (!have_ct && opts->content_type && *opts->content_type) {
+        char ctline[256];
+        snprintf(ctline, sizeof(ctline), "Content-Type: %s", opts->content_type);
+        hdrs = g_curl.slist_append(hdrs, ctline);
+    }
+    if (hdrs)
+        g_curl.easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
     if (method && strcmp(method, "GET") != 0)
         g_curl.easy_setopt(h, CURLOPT_CUSTOMREQUEST, method);
     if (body && body_len > 0) {
@@ -341,7 +354,9 @@ int http_get_stream(const char *url, const char *extra_headers, http_write_cb cb
     g_curl.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
     g_curl.easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
     g_curl.easy_setopt(h, CURLOPT_MAXREDIRS, 5L);
-    g_curl.easy_setopt(h, CURLOPT_TIMEOUT, 0L);
+    /* 总超时兜底 10 分钟。原来 TIMEOUT=0（永不超时）只靠 60s 低速保护，
+     * 一个慢速响应能永久占住 FUSE 工作线程。 */
+    g_curl.easy_setopt(h, CURLOPT_TIMEOUT_MS, 600000L);
     g_curl.easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 20L);
     g_curl.easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
     g_curl.easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 60L);
@@ -488,6 +503,8 @@ int http_put_stream(const char *url, const char *extra_headers, const char *data
         if (err)
             snprintf(err, errcap, "curl: %s",
                      g_curl.easy_strerror ? g_curl.easy_strerror(rc) : "error");
+        if (resp)
+            http_resp_free(resp);   /* 与 http_request 一致：错误路径不留半截缓冲 */
         return -1;
     }
     return 0;

@@ -159,14 +159,52 @@ cat > "$WORK/control/postinst" <<'EOF'
 # 注意：opkg 会先解包默认 conffile，postinst 运行时 /etc/config/quarkopen
 # 已经存在（内容为空凭据）。所以不能只看文件是否存在，要看新配置是否
 # 已有 refresh_token；没有而旧配置有，就把旧配置迁移过来。
+#
+# 迁移方式：uci export 旧包 -> 改包名/section 名 -> import 到临时配置目录
+# -> 把"旧项目里存在的 option"逐条搬进新配置。
+# 不要 cp -f 整份覆盖：那样会把新版本新增的默认值和注释全冲掉，
+# 用户在新版本里改过的项也会被旧值盖回去。
 NEW_RT=$(uci -q get quarkopen.quarkopen.refresh_token 2>/dev/null)
 OLD_RT=$(uci -q get quarkmount.quarkmount.refresh_token 2>/dev/null)
-if [ -z "$NEW_RT" ] && [ -n "$OLD_RT" ]; then
-    cp -f /etc/config/quarkmount /etc/config/quarkopen
-    sed -i "s/^config quarkmount 'quarkmount'/config quarkopen 'quarkopen'/" /etc/config/quarkopen
-    sed -i "s#/var/log/quarkmount.log#/var/log/quarkopen.log#g; s#/etc/quarkmount/state.json#/etc/quarkopen/state.json#g" /etc/config/quarkopen
-    chmod 0600 /etc/config/quarkopen
-    echo "已从 quarkmount 迁移配置到 quarkopen"
+if [ -z "$NEW_RT" ] && [ -n "$OLD_RT" ] && [ -f /etc/config/quarkmount ]; then
+    MIG_DIR=/tmp/quarkopen-migrate.$$
+    mkdir -p "$MIG_DIR"
+    if uci -q export quarkmount 2>/dev/null | sed \
+            -e 's/^package quarkmount/package quarkopen/' \
+            -e "s/^config quarkmount 'quarkmount'/config quarkopen 'quarkopen'/" \
+            -e 's#/var/log/quarkmount.log#/var/log/quarkopen.log#g' \
+            -e 's#/etc/quarkmount/state.json#/etc/quarkopen/state.json#g' \
+            > "$MIG_DIR/export" && [ -s "$MIG_DIR/export" ]; then
+        uci -c "$MIG_DIR" -q import quarkopen < "$MIG_DIR/export" 2>/dev/null
+        # 逐条搬：option 用 set（旧值是用户的真实设置，覆盖新包默认值），
+        # list 用 add_list；新包独有的 option 不在旧配置里，自然不受影响。
+        uci -c "$MIG_DIR" -q export quarkopen 2>/dev/null | while IFS= read -r line; do
+            l=$(printf '%s' "$line" | sed 's/^[ 	]*//')
+            case "$l" in
+            option\ *|list\ *) ;;
+            *) continue ;;
+            esac
+            kind=${l%% *}
+            rest=${l#* }
+            name=${rest%% *}
+            val=${rest#* }
+            # 去掉 uci export 给值加的首尾单引号
+            val=${val#\'}
+            val=${val%\'}
+            [ -n "$name" ] || continue
+            if [ "$kind" = list ]; then
+                uci -q add_list "quarkopen.quarkopen.$name=$val"
+            else
+                # 旧值为空就不覆盖新包默认值
+                [ -n "$val" ] || continue
+                uci -q set "quarkopen.quarkopen.$name=$val"
+            fi
+        done
+        uci -q commit quarkopen
+        chmod 0600 /etc/config/quarkopen 2>/dev/null
+        echo "已从 quarkmount 迁移配置到 quarkopen"
+    fi
+    rm -rf "$MIG_DIR"
 fi
 mkdir -p /etc/quarkopen 2>/dev/null
 chmod 0700 /etc/quarkopen 2>/dev/null
@@ -188,9 +226,10 @@ rm -f /etc/rc.d/S*quarkmount /etc/rc.d/K*quarkmount 2>/dev/null
 [ -f /etc/config/quarkmount ] && mv -f /etc/config/quarkmount /etc/config/quarkmount.migrated.bak 2>/dev/null
 rm -f /etc/config/quarkmount-opkg 2>/dev/null
 
-[ -f /etc/config/quarkopen ] || exit 0
+# 注意：这里不能因为 /etc/config/quarkopen 不存在就 exit 0——
+# 后面建缓存目录 / 刷 ACL / 设开机自启都要照常执行。
 
-# 缓存目录按配置创建（默认在大容量盘上）
+# 缓存目录按配置创建（必须放在大容量盘上）
 CACHE_DIR=$(uci -q get quarkopen.quarkopen.cache_dir 2>/dev/null)
 if [ -n "$CACHE_DIR" ]; then
 	mkdir -p "$CACHE_DIR" 2>/dev/null

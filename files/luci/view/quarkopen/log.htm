@@ -80,7 +80,9 @@
 
 	function qm_clearlog() {
 		qm_ask('<%:确定清空全部日志？%>', function() {
-			location.href = '<%=url('admin/nas/quarkopen/clearlog')%>';
+			// 后端是 post() 端点，GET 过去必然 405；必须带 token 走 POST 表单提交
+			var f = document.getElementById('qm_clearlog_form');
+			if (f) f.submit();
 		});
 	}
 
@@ -94,7 +96,10 @@
 			var box = document.getElementById('qm_logbox');
 			if (!box) return;
 			var atBottom = (box.scrollTop + box.clientHeight >= box.scrollHeight - 20);
-			box.innerHTML = x.responseText || '(空)';
+			// 网盘文件名会进日志（路径、错误信息），用 innerHTML 渲染就是存储型 XSS：
+			// 管理员打开日志页即执行脚本。这里一律 textContent；
+			// #qm_logbox 的 .qm-pre 已有 white-space: pre-wrap，换行不受影响。
+			box.textContent = x.responseText || '(空)';
 			if (atBottom || manual) box.scrollTop = box.scrollHeight;
 			var st = document.getElementById('qm_status');
 			if (st) st.textContent = new Date().toLocaleTimeString();
@@ -166,6 +171,15 @@
 		</div>
 	</div>
 </fieldset>
+</form>
+
+<!--
+	清空日志：后端是 post("action_clearlog")，GET 过去必然 405。
+	这里放一个隐藏表单，确认后 submit()（与上面的 logsave 表单同样带 token）。
+	注意不能嵌在 qm_log_form 里：HTML 不允许嵌套 form。
+-->
+<form id="qm_clearlog_form" method="post" action="<%=url('admin/nas/quarkopen/clearlog')%>" style="display:none">
+<input type="hidden" name="token" value="<%=pcdata(token or '')%>" />
 </form>
 
 <fieldset class="cbi-section">

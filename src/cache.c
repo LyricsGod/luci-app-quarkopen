@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,7 +47,7 @@ static struct {
     int rebuild_interval_ms;
     /* 轮询线程 */
     pthread_t poller;
-    int poller_run;
+    volatile int poller_run;
     int poller_started;
     qquark *q;
     int64_t last_full_refresh;   /* ms */
@@ -55,9 +56,87 @@ static struct {
 /* 目录缓存文件的读写锁：FUSE 线程池并发访问，且 upsert 需要读-改-写原子 */
 static pthread_mutex_t g_dir_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* 块索引（.index）读-改-写用的分段锁：同一 fid 目录串行，不同目录并行。
+ * 之前完全无锁，而且所有线程共用同一个 .index.tmp，并发写会互相截断、
+ * rename 互相覆盖，实测 1200 个块的索引只剩 44 条。 */
+#define IDX_LOCKS 64
+static pthread_mutex_t g_idx_locks[IDX_LOCKS];
+static pthread_once_t g_idx_once = PTHREAD_ONCE_INIT;
+
+static void idx_locks_init(void)
+{
+    int i;
+    for (i = 0; i < IDX_LOCKS; i++)
+        pthread_mutex_init(&g_idx_locks[i], NULL);
+}
+
+static pthread_mutex_t *idx_lock_for(const char *fid_dir)
+{
+    unsigned long h = 5381;
+    const char *p;
+    pthread_once(&g_idx_once, idx_locks_init);
+    for (p = fid_dir; p && *p; p++)
+        h = ((h << 5) + h) + (unsigned char)*p;
+    return &g_idx_locks[h % IDX_LOCKS];
+}
+
+/* 临时文件名：带 pid + 线程号，避免多线程/多进程共用同一个 tmp 互相截断 */
+static void tmp_name(char *out, size_t cap, const char *path)
+{
+    snprintf(out, cap, "%s.tmp.%d.%lu", path, (int)getpid(),
+             (unsigned long)(uintptr_t)pthread_self());
+}
+
+/* 期望的块大小：整块 = block_size，末块 = file_size - 块起点。
+ * file_size < 0 表示未知（返回 -1，不校验）；块号越界返回 0（不应存在）。 */
+static int64_t block_expect_size(int64_t block_index, int64_t file_size)
+{
+    int64_t start;
+    if (file_size < 0)
+        return -1;
+    if (block_index < 0 || block_index > file_size / C.block_size)
+        return 0;
+    start = block_index * C.block_size;
+    if (start >= file_size)
+        return 0;
+    return (file_size - start) < C.block_size ? (file_size - start) : C.block_size;
+}
+
+static int64_t rm_rf_contents(const char *path);
+
+/* 清掉崩溃留下的临时文件（*.tmp.*）和没删完的 *.purge.* 目录，避免占空间 */
+static void rm_tmp_files(const char *path)
+{
+    DIR *d = opendir(path);
+    struct dirent *e;
+    if (!d)
+        return;
+    while ((e = readdir(d)) != NULL) {
+        char full[640];
+        struct stat st;
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+        snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
+        if (lstat(full, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (strstr(e->d_name, ".purge.")) {
+                rm_rf_contents(full);
+                rmdir(full);
+            } else {
+                rm_tmp_files(full);
+            }
+        } else if (strstr(e->d_name, ".tmp.")) {
+            unlink(full);
+        }
+    }
+    closedir(d);
+}
+
 static int dir_get_nolock(const char *fid, qfile_list *list,
                           int64_t *mtime_ns, int64_t *size);
 static void dir_put_nolock(const char *fid, const qfile_list *list);
+static int64_t rm_rf_contents(const char *path);
 
 /* ------------------------------------------------------------ 工具 */
 static void hexmd5(const char *s, char out[33])
@@ -162,10 +241,16 @@ int cache_init(const qm_config *cfg)
     }
     snprintf(C.root, sizeof(C.root), "%s", cfg->cache_dir);
     snprintf(C.dirs, sizeof(C.dirs), "%s/%s", C.root, DIR_SUBDIR);
-    /* 文件块目录带块大小后缀：块大小改变后块号含义变了，
-     * 必须隔离，否则新程序按 8MB 块号去读旧的 2MB 块会得到错误数据。 */
-    snprintf(C.files, sizeof(C.files), "%s/%s_%dMB", C.root, FILE_SUBDIR,
-             (int)(C.block_size / (1024 * 1024)));
+    /* 文件块目录带块大小后缀：块大小改变后块号含义变了，必须隔离。
+     * 整 MB 的块大小沿用旧的 files_<N>MB 目录名（兼容已有缓存）；
+     * 非整 MB 的用字节数命名——之前一律按整 MB 取整，512KB 和 256KB
+     * 会落进同一个 files_0MB，改块大小后读到的是错误偏移的数据。 */
+    if (C.block_size % (1024 * 1024) == 0)
+        snprintf(C.files, sizeof(C.files), "%s/%s_%lldMB", C.root, FILE_SUBDIR,
+                 (long long)(C.block_size / (1024 * 1024)));
+    else
+        snprintf(C.files, sizeof(C.files), "%s/%s_%lldB", C.root, FILE_SUBDIR,
+                 (long long)C.block_size);
 
     if (mkdir_p(C.root, 0755) != 0 || mkdir_p(C.dirs, 0755) != 0 ||
         mkdir_p(C.files, 0755) != 0) {
@@ -203,18 +288,36 @@ int cache_init(const qm_config *cfg)
              C.root, (long long)total_mb, (long long)free_mb, C.max_mb, C.min_free_mb);
     }
 
+    /* 上次崩溃可能留下写了一半的临时文件 */
+    rm_tmp_files(C.dirs);
+    rm_tmp_files(C.files);
+
     scan_usage(C.files, &C.used_bytes, &C.used_files);
     LOGI("缓存：已有 %lld MB / %d 个文件", (long long)(C.used_bytes / 1048576), C.used_files);
 
     C.enabled = 1;
     C.ready = 1;
-    C.last_full_refresh = now_ms();
+    C.last_full_refresh = mono_ms();
     return 0;
 }
 
 void cache_shutdown(void)
 {
+    int waited = 0;
     cache_stop_poller();
+    /* 后台重建线程是 detach 的：先请求中止，再等它退出，
+     * 否则它会在 C / q 被释放后继续使用（use-after-free）。 */
+    cache_rebuild_cancel();
+    while (waited < 100) {           /* 最多等 5 秒 */
+        int running;
+        pthread_mutex_lock(&C.lock);
+        running = C.rebuild.running;
+        pthread_mutex_unlock(&C.lock);
+        if (!running)
+            break;
+        sleep_ms(50);
+        waited++;
+    }
     C.ready = 0;
     C.enabled = 0;
 }
@@ -339,7 +442,9 @@ static int dir_get_nolock(const char *fid, qfile_list *list,
     /* TTL 检查 */
     if (C.ttl_hours > 0) {
         int64_t age_ms = now_ms() - hdr.written_ms;
-        if (age_ms > (int64_t)C.ttl_hours * 3600 * 1000) {
+        /* 时钟被回调（written_ms 在"未来"）时 age 为负，之前的比较恒假，
+         * 过期缓存会永久生效；按已过期处理。 */
+        if (age_ms < 0 || age_ms > (int64_t)C.ttl_hours * 3600 * 1000) {
             LOGD("目录缓存过期: fid=%s 龄期 %lldh", fid, (long long)(age_ms / 3600000));
             fclose(fp);
             unlink(path);
@@ -388,8 +493,12 @@ static int dir_get_nolock(const char *fid, qfile_list *list,
         free(nm);
     }
     fclose(fp);
-    if (list->count == 0 && hdr.count > 0) {
+    /* 读到的条目数必须与头部声明一致：截断/损坏的文件不能当命中，
+     * 否则目录里会凭空少文件（掉电、SIGKILL、磁盘满都会留下这种文件）。 */
+    if (list->count != hdr.count) {
+        LOGD("目录缓存条目数不符: fid=%s 头=%d 实读=%d，丢弃", fid, hdr.count, list->count);
         qfile_list_free(list);
+        unlink(path);
         return -1;
     }
     LOGD("目录缓存命中: fid=%s 共 %d 项", fid, list->count);
@@ -472,7 +581,9 @@ static void dir_put_nolock(const char *fid, const qfile_list *list)
     if (!fid)
         fid = "0";
     dir_cache_path(fid, path, sizeof(path));
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    /* 临时名带 pid+线程号：守护进程与 cacherefresh/refreshlayers 独立进程
+     * 可能同时写同一个目录，共用 .tmp 会互相截断出半截文件。 */
+    tmp_name(tmp, sizeof(tmp), path);
 
     fp = fopen(tmp, "wb");
     if (!fp) {
@@ -510,6 +621,7 @@ static void dir_put_nolock(const char *fid, const qfile_list *list)
             break;
     }
     fflush(fp);
+    fsync(fileno(fp));   /* rename 之前落盘，避免掉电后留下头正确、内容不全的 .idx */
     fclose(fp);
     if (rename(tmp, path) != 0) {
         LOGD("目录缓存 rename 失败: %s", strerror(errno));
@@ -587,34 +699,42 @@ static int64_t index_lookup(const char *fid_dir, int64_t block_idx)
     FILE *fp;
     long long b, seq;
     int64_t found = -1;
+    pthread_mutex_t *lk = idx_lock_for(fid_dir);
 
     index_path_for(fid_dir, ip, sizeof(ip));
+    pthread_mutex_lock(lk);
     fp = fopen(ip, "r");
-    if (!fp)
-        return -1;
-    while (fscanf(fp, "%lld %lld", &b, &seq) == 2) {
-        if (b == (long long)block_idx) {
-            found = (int64_t)seq;
-            break;
+    if (fp) {
+        while (fscanf(fp, "%lld %lld", &b, &seq) == 2) {
+            if (b == (long long)block_idx) {
+                found = (int64_t)seq;
+                break;
+            }
         }
+        fclose(fp);
     }
-    fclose(fp);
+    pthread_mutex_unlock(lk);
     return found;
 }
 
 static void index_store(const char *fid_dir, int64_t block_idx, int64_t seq)
 {
-    char ip[640], tmp[680];
+    char ip[640], tmp[700];
     FILE *fp, *out;
     long long b, s;
     int replaced = 0;
+    pthread_mutex_t *lk = idx_lock_for(fid_dir);
 
     index_path_for(fid_dir, ip, sizeof(ip));
-    snprintf(tmp, sizeof(tmp), "%s.tmp", ip);
+    tmp_name(tmp, sizeof(tmp), ip);
 
+    /* 读-改-写整段持锁：同一 fid 目录串行，tmp 名带 pid+线程号 */
+    pthread_mutex_lock(lk);
     out = fopen(tmp, "w");
-    if (!out)
+    if (!out) {
+        pthread_mutex_unlock(lk);
         return;
+    }
     fp = fopen(ip, "r");
     if (fp) {
         while (fscanf(fp, "%lld %lld", &b, &s) == 2) {
@@ -631,6 +751,7 @@ static void index_store(const char *fid_dir, int64_t block_idx, int64_t seq)
         fprintf(out, "%lld %lld\n", (long long)block_idx, (long long)seq);
     fclose(out);
     rename(tmp, ip);
+    pthread_mutex_unlock(lk);
 }
 
 
@@ -648,25 +769,42 @@ static void file_block_path(const char *fid, int64_t idx, char *out, size_t cap)
     snprintf(out, cap, "%s/%lld.blk", d, (long long)idx);
 }
 
-int cache_file_has(const char *fid, int64_t block_index)
+int cache_file_has_ex(const char *fid, int64_t block_index, int64_t file_size)
 {
     char path[640];
     struct stat st;
+    int64_t expect;
 
     if (!C.enabled || !C.file_enable || !fid)
         return 0;
     file_block_path(fid, block_index, path, sizeof(path));
     if (stat(path, &st) != 0 || st.st_size <= 0)
         return 0;
+    expect = block_expect_size(block_index, file_size);
+    if (expect >= 0 && (int64_t)st.st_size != expect) {
+        /* 残缺块（写到一半崩溃、块大小改过）：删掉，按未命中处理。
+         * 之前只判 size>0，半截块会被当成完整块长期命中。 */
+        LOGD("块大小不符，丢弃: fid=%s blk=%lld 实际 %lld 期望 %lld",
+             fid, (long long)block_index, (long long)st.st_size, (long long)expect);
+        unlink(path);
+        return 0;
+    }
     return 1;
 }
 
-int cache_file_read(const char *fid, int64_t offset, char *buf, size_t want)
+int cache_file_has(const char *fid, int64_t block_index)
 {
-    int64_t idx, boff;
+    return cache_file_has_ex(fid, block_index, -1);
+}
+
+int cache_file_read_ex(const char *fid, int64_t offset, char *buf, size_t want,
+                       int64_t file_size)
+{
+    int64_t idx, boff, expect;
     char path[640];
     int fd;
     ssize_t n;
+    struct stat st;
 
     if (!C.enabled || !C.file_enable || !fid || !buf || want == 0)
         return -1;
@@ -679,6 +817,16 @@ int cache_file_read(const char *fid, int64_t offset, char *buf, size_t want)
     if (fd < 0)
         return -1;
 
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return -1;
+    }
+    expect = block_expect_size(idx, file_size);
+    if (expect >= 0 && (int64_t)st.st_size != expect) {
+        close(fd);
+        unlink(path);
+        return -1;
+    }
     if (lseek(fd, (off_t)boff, SEEK_SET) < 0) {
         close(fd);
         return -1;
@@ -688,43 +836,69 @@ int cache_file_read(const char *fid, int64_t offset, char *buf, size_t want)
     if (n <= 0)
         return -1;
 
-    /* 刷新访问序号，保证 LRU 反映真实使用顺序 */
+    /* 刷新访问序号，保证 LRU 反映真实使用顺序。
+     * 索引是整文件读-改-写，热点块没必要每次命中都重写：
+     * 已记录的序号落后不到 16 就跳过，显著降低读路径上的写放大。 */
     {
         char fdir[600];
         int64_t idx2 = 0;
-        if (parse_block_path(path, fdir, sizeof(fdir), &idx2) == 0)
-            {
-                int64_t seq;
+        if (parse_block_path(path, fdir, sizeof(fdir), &idx2) == 0) {
+                int64_t seq, cur;
                 pthread_mutex_lock(&C.stat_lock);
                 seq = ++C.used_seq;
                 pthread_mutex_unlock(&C.stat_lock);
+                cur = index_lookup(fdir, idx2);
+                if (cur < 0 || cur + 16 < seq)
                 index_store(fdir, idx2, seq);
-            }
+        }
     }
 
     LOGD("文件缓存命中: fid=%s off=%lld 读到 %zd 字节",
          fid, (long long)offset, n);
+    if (n > INT_MAX)
+        n = INT_MAX;
     return (int)n;
+}
+
+int cache_file_read(const char *fid, int64_t offset, char *buf, size_t want)
+{
+    return cache_file_read_ex(fid, offset, buf, want, -1);
+}
+
+/* 容量判断的唯一口径：容量上限 + 磁盘保留空间。
+ * capacity_ok 与 cache_evict_for 必须用同一套阈值，否则会出现
+ * "判断说放不下、淘汰说没触发"，缓存里有数据却既不淘汰也不写入。 */
+static int over_limit(int64_t used_bytes, int64_t need, int64_t free_mb, int64_t freed_bytes)
+{
+    if (C.max_mb > 0 && used_bytes + need > (int64_t)C.max_mb * 1024 * 1024)
+        return 1;
+    if (C.min_free_mb > 0 && free_mb >= 0 &&
+        free_mb - (need + freed_bytes) / 1048576 < C.min_free_mb)
+        return 1;
+    return 0;
+}
+
+/* 当前可用空间（MB）；未启用保留空间或 statvfs 失败时返回 -1 */
+static int64_t disk_free_mb(void)
+{
+    struct statvfs sv;
+    if (C.min_free_mb <= 0)
+        return -1;
+    if (statvfs(C.root, &sv) != 0)
+        return -1;
+    return (int64_t)sv.f_bavail * sv.f_frsize / (1024 * 1024);
 }
 
 /* 纯容量判断，无副作用（会被循环里反复调用） */
 static int capacity_ok(size_t need)
 {
-    struct statvfs sv;
     int64_t used;
 
     pthread_mutex_lock(&C.stat_lock);
     used = C.used_bytes;
     pthread_mutex_unlock(&C.stat_lock);
 
-    if (C.max_mb > 0 && used + (int64_t)need > (int64_t)C.max_mb * 1024 * 1024)
-        return 0;
-    if (C.min_free_mb > 0 && statvfs(C.root, &sv) == 0) {
-        int64_t free_mb = (int64_t)sv.f_bavail * sv.f_frsize / (1024 * 1024);
-        if (free_mb - (int64_t)(need / 1048576) < C.min_free_mb)
-            return 0;
-    }
-    return 1;
+    return !over_limit(used, (int64_t)need, disk_free_mb(), 0);
 }
 
 /* 定期用实际磁盘占用校准估算值，防止漂移。
@@ -752,13 +926,28 @@ static void calibrate_maybe(void)
     pthread_mutex_unlock(&C.stat_lock);
 }
 
-int cache_file_write(const char *fid, int64_t block_index, const char *data, size_t len)
+int cache_file_write_ex(const char *fid, int64_t block_index, const char *data, size_t len,
+                        int64_t file_size)
 {
-    char dir[512], path[640];
+    char dir[512], path[640], tmp[700];
     int fd;
+    int64_t expect;
+    struct stat old;
+    int64_t old_size = 0;
+    int had_old = 0;
 
     if (!C.enabled || !C.file_enable || !fid || !data || len == 0)
         return -1;
+
+    /* 只接受大小等于期望值的完整块：半截块一旦落盘就会被当成完整块长期命中 */
+    expect = block_expect_size(block_index, file_size);
+    if (expect == 0)
+        return -1;                  /* 块号越界 */
+    if (expect > 0 && (int64_t)len != expect) {
+        LOGD("拒绝写入不完整的块: fid=%s blk=%lld %zu/%lld 字节",
+             fid, (long long)block_index, len, (long long)expect);
+        return -1;
+    }
 
     /* 容量不足时先淘汰，给本次写入腾出空间。
      * 注意：capacity_ok 用的是写入前的 used_bytes，这里必须先把
@@ -768,9 +957,15 @@ int cache_file_write(const char *fid, int64_t block_index, const char *data, siz
         int guard = 0;
         /* 腾空间：每次淘汰后重新判断，最多 8 轮（每轮至少删 1 块） */
         while (!capacity_ok(len) && guard++ < 8) {
-            int64_t before = C.used_bytes;
+            int64_t before, after;
+            pthread_mutex_lock(&C.stat_lock);
+            before = C.used_bytes;
+            pthread_mutex_unlock(&C.stat_lock);
             cache_evict_for((int64_t)len);
-            if (C.used_bytes >= before)
+            pthread_mutex_lock(&C.stat_lock);
+            after = C.used_bytes;
+            pthread_mutex_unlock(&C.stat_lock);
+            if (after >= before)
                 break;              /* 没东西可删了 */
         }
         if (!capacity_ok(len)) {
@@ -783,16 +978,39 @@ int cache_file_write(const char *fid, int64_t block_index, const char *data, siz
     if (mkdir_p(dir, 0755) != 0)
         return -1;
     file_block_path(fid, block_index, path, sizeof(path));
+    tmp_name(tmp, sizeof(tmp), path);
 
-    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    /* 先写临时文件再 rename：读者永远看不到写了一半的块。
+     * 之前是 open(O_TRUNC)+write 原地写，并发读会读到半截块。 */
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return -1;
-    if (write(fd, data, len) != (ssize_t)len) {
-        close(fd);
-        unlink(path);
-        return -1;
+    {
+        const char *p = data;
+        size_t left = len;
+        while (left > 0) {
+            ssize_t w = write(fd, p, left);
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR)
+                    continue;
+                close(fd);
+                unlink(tmp);
+                return -1;
+            }
+            p += w;
+            left -= (size_t)w;
+        }
     }
     close(fd);
+
+    if (stat(path, &old) == 0 && old.st_size > 0) {
+        had_old = 1;
+        old_size = (int64_t)old.st_size;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
 
     /* 记录写入序号（全局单调递增），LRU 淘汰按它排序。
      * 不能依赖文件时间戳：同一秒内写入的多个块时间戳相同，
@@ -800,22 +1018,29 @@ int cache_file_write(const char *fid, int64_t block_index, const char *data, siz
     {
         char fdir[600];
         int64_t idx2 = 0;
-        if (parse_block_path(path, fdir, sizeof(fdir), &idx2) == 0)
-            {
+        if (parse_block_path(path, fdir, sizeof(fdir), &idx2) == 0) {
                 int64_t seq;
                 pthread_mutex_lock(&C.stat_lock);
                 seq = ++C.used_seq;
                 pthread_mutex_unlock(&C.stat_lock);
                 index_store(fdir, idx2, seq);
-            }
+        }
     }
 
     pthread_mutex_lock(&C.stat_lock);
-    C.used_bytes += (int64_t)len;
-    C.used_files++;
+    C.used_bytes += (int64_t)len - old_size;   /* 覆盖写要扣掉旧块大小，否则统计漂移 */
+    if (C.used_bytes < 0)
+        C.used_bytes = 0;
+    if (!had_old)
+        C.used_files++;
     pthread_mutex_unlock(&C.stat_lock);
     LOGD("文件缓存写入: fid=%s blk=%lld %zu 字节", fid, (long long)block_index, len);
     return 0;
+}
+
+int cache_file_write(const char *fid, int64_t block_index, const char *data, size_t len)
+{
+    return cache_file_write_ex(fid, block_index, data, len, -1);
 }
 
 void cache_file_invalidate(const char *fid)
@@ -903,6 +1128,9 @@ int64_t cache_evict_for(int64_t need)
     int64_t freed = 0;
     int64_t actual_bytes = 0;
     int actual_files = 0;
+    int removed = 0;
+    int64_t free_mb;
+    int64_t left_bytes;
     int i;
 
     if (!C.enabled)
@@ -917,8 +1145,10 @@ int64_t cache_evict_for(int64_t need)
     for (i = 0; i < l.n; i++)
         actual_bytes += l.v[i].size;
     actual_files = l.n;
+    pthread_mutex_lock(&C.stat_lock);
     C.used_bytes = actual_bytes;
     C.used_files = actual_files;
+    pthread_mutex_unlock(&C.stat_lock);
 
     if (l.n == 0) {
         free(l.v);
@@ -928,13 +1158,7 @@ int64_t cache_evict_for(int64_t need)
 
     {
         int64_t limit_bytes = (int64_t)C.max_mb * 1024 * 1024;
-        struct statvfs sv;
-        int64_t free_mb = 0;
         int64_t evict_bytes = (int64_t)C.evict_mb * 1024 * 1024;
-        int triggered;
-
-        if (C.min_free_mb > 0 && statvfs(C.root, &sv) == 0)
-            free_mb = (int64_t)sv.f_bavail * sv.f_frsize / (1024 * 1024);
 
         /* 满后一次性释放 evict_mb（默认 5GB），而不是每次只删刚够的
          * 一两个块。逐块删除会让缓存长期贴在上限附近：每写入一块就要
@@ -945,38 +1169,39 @@ int64_t cache_evict_for(int64_t need)
         if (evict_bytes > 0 && C.max_mb > 0 && evict_bytes > limit_bytes / 2)
             evict_bytes = limit_bytes / 2;  /* 至少保留一半容量，避免一次删空 */
 
-        triggered = 0;
-        if (C.max_mb > 0 && actual_bytes + need > limit_bytes)
-            triggered = 1;
-        if (C.min_free_mb > 0 && free_mb < C.min_free_mb)
-            triggered = 1;
-        if (!triggered) {
+        /* 与 capacity_ok 用同一个 over_limit 口径（之前两处阈值不一致：
+         * 判断用 free-need<min_free，淘汰用 free<min_free，结果缓存里
+         * 有数据可淘汰却既不淘汰也不写入）。 */
+        free_mb = disk_free_mb();
+        if (!over_limit(actual_bytes, need, free_mb, 0)) {
             free(l.v);
             return 0;
         }
 
         for (i = 0; i < l.n; i++) {
-            int over = 0;
-            if (C.max_mb > 0 && actual_bytes - freed + need > limit_bytes)
-                over = 1;
-            if (C.min_free_mb > 0 && free_mb + freed / 1048576 < C.min_free_mb)
-                over = 1;
-            if (!over && freed >= evict_bytes)
+            if (!over_limit(actual_bytes - freed, need, free_mb, freed) &&
+                freed >= evict_bytes)
                 break;
             if (unlink(l.v[i].path) == 0) {
                 freed += l.v[i].size;
-                C.used_files--;
+                removed++;
             }
         }
     }
-    C.used_bytes = actual_bytes - freed;
-    if (C.used_bytes < 0)
-        C.used_bytes = 0;
+    left_bytes = actual_bytes - freed;
+    if (left_bytes < 0)
+        left_bytes = 0;
+    pthread_mutex_lock(&C.stat_lock);
+    C.used_bytes = left_bytes;
+    C.used_files = actual_files - removed;
+    if (C.used_files < 0)
+        C.used_files = 0;
+    pthread_mutex_unlock(&C.stat_lock);
     free(l.v);
 
     if (freed > 0)
         LOGI("缓存淘汰：释放 %lld MB，当前 %lld MB",
-             (long long)(freed / 1048576), (long long)(C.used_bytes / 1048576));
+             (long long)(freed / 1048576), (long long)(left_bytes / 1048576));
     return freed;
 }
 
@@ -1005,19 +1230,92 @@ void cache_stats(int64_t *bytes, int *files, int64_t *dir_entries)
     }
 }
 
-int64_t cache_purge(void)
+/* 把一个目录整体改名再删：并发的 cache_file_write 不会在"删到一半"的目录里
+ * 写文件（要么写进新建的同名目录，要么 open 失败），避免边删边写。
+ * 返回释放的字节数；目录不存在返回 0。 */
+static int64_t purge_dir(const char *dir)
 {
+    char old[512];
+    int64_t freed;
+
+    if (!dir || !*dir)
+        return 0;
+    snprintf(old, sizeof(old), "%s.purge.%lld", dir, (long long)now_ms());
+    if (rename(dir, old) == 0) {
+        mkdir_p(dir, 0755);
+        freed = rm_rf_contents(old);
+        rmdir(old);
+    } else {
+        freed = rm_rf_contents(dir);
+    }
+    return freed;
+}
+
+/* 只释放文件块缓存：所有 files_* 目录（当前块大小的 + 以前用别的块大小建的）。 */
+int64_t cache_purge_blocks(void)
+{
+    char names[64][256];      /* d_name 最长 255 */
+    int n = 0, i;
     int64_t freed = 0;
+    DIR *d;
+    struct dirent *e;
+    size_t pfx = strlen(FILE_SUBDIR) + 1;   /* "files_" */
+
     if (!C.enabled)
         return 0;
     pthread_mutex_lock(&C.lock);
-    freed = rm_rf_contents(C.files);
-    rm_rf_contents(C.dirs);
+    /* 先把名字收集齐再删：边 readdir 边 rename 的行为未定义 */
+    d = opendir(C.root);
+    if (d) {
+        while ((e = readdir(d)) != NULL && n < 64) {
+            if (strncmp(e->d_name, FILE_SUBDIR "_", pfx) != 0)
+                continue;
+            snprintf(names[n], sizeof(names[0]), "%s", e->d_name);
+            n++;
+        }
+        closedir(d);
+    }
+    for (i = 0; i < n; i++) {
+        char full[600];
+        size_t rl = strlen(C.root);
+        size_t nl = strlen(names[i]);
+        if (rl + 1 + nl + 1 > sizeof(full))
+            continue;               /* 名字超长：不可能是正常块目录 */
+        memcpy(full, C.root, rl);
+        full[rl] = '/';
+        memcpy(full + rl + 1, names[i], nl + 1);
+        freed += purge_dir(full);
+    }
+    mkdir_p(C.files, 0755);
+    pthread_mutex_lock(&C.stat_lock);
     C.used_bytes = 0;
     C.used_files = 0;
+    pthread_mutex_unlock(&C.stat_lock);
+    pthread_mutex_unlock(&C.lock);
+    LOGI("文件块缓存已释放 %lld MB", (long long)(freed / 1048576));
+    return freed;
+}
+
+/* 只清空目录缓存（.idx）并同步清掉内存目录缓存；文件块缓存保留。 */
+int64_t cache_purge_dirs(void)
+{
+    int64_t freed;
+
+    if (!C.enabled)
+        return 0;
+    pthread_mutex_lock(&C.lock);
+    freed = purge_dir(C.dirs);
     pthread_mutex_unlock(&C.lock);
     /* 同步清空内存目录缓存，否则清空后仍从内存返回旧目录 */
     quark_cache_flush_all();
+    LOGI("目录缓存已清空，释放 %lld MB", (long long)(freed / 1048576));
+    return freed;
+}
+
+int64_t cache_purge(void)
+{
+    int64_t freed = cache_purge_blocks();
+    freed += cache_purge_dirs();
     LOGI("缓存已清空，释放 %lld MB", (long long)(freed / 1048576));
     return freed;
 }
@@ -1039,11 +1337,17 @@ static void *poller_main(void *arg)
 
         /* TTL 到期：全量失效 */
         if (C.ttl_hours > 0) {
-            int64_t age = now_ms() - C.last_full_refresh;
+            int64_t last, age;
+            pthread_mutex_lock(&C.lock);
+            last = C.last_full_refresh;
+            pthread_mutex_unlock(&C.lock);
+            age = mono_ms() - last;
             if (age > (int64_t)C.ttl_hours * 3600 * 1000) {
                 LOGI("目录缓存 TTL(%dh) 到期，全量刷新", C.ttl_hours);
                 cache_dir_invalidate_all();
-                C.last_full_refresh = now_ms();
+                pthread_mutex_lock(&C.lock);
+                C.last_full_refresh = mono_ms();
+                pthread_mutex_unlock(&C.lock);
             }
         }
 
@@ -1150,7 +1454,7 @@ static void rebuild_state_save(const cache_rebuild_stat *st)
     if (!C.enabled)
         return;
     rebuild_state_path(path, sizeof(path));
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    tmp_name(tmp, sizeof(tmp), path);
     fp = fopen(tmp, "w");
     if (!fp)
         return;
@@ -1273,6 +1577,8 @@ static int cache_refresh_range(qquark *q, const char *start_fid, const char *sta
             snprintf(err, errcap, "未登录");
         return -1;
     }
+    if (err && errcap)
+        err[0] = '\0';       /* 成功路径不要留下调用方缓冲区里的旧错误 */
 
     if (C.rebuild_interval_ms <= 0)
         C.rebuild_interval_ms = 150;    /* 默认每个目录间隔 150ms，约 6-7 个/秒 */
@@ -1361,6 +1667,9 @@ static int cache_refresh_range(qquark *q, const char *start_fid, const char *sta
                     have_fresh = 1;
 
                 if (have_fresh) {
+                    /* 增量分支同样会打 API，一样要节流 */
+                    if (C.rebuild_interval_ms > 0)
+                        sleep_ms(C.rebuild_interval_ms);
                     if (dir_list_equal(&cached, &fresh)) {
                         /* 没变化：沿用缓存，不重写文件。
                          * 并且标记子目录"可跳过比对"——父目录没变，
@@ -1482,7 +1791,9 @@ done:
     C.rebuild_cancel = 0;
     pthread_mutex_unlock(&C.lock);
 
-    C.last_full_refresh = now_ms();
+    pthread_mutex_lock(&C.lock);
+    C.last_full_refresh = mono_ms();
+    pthread_mutex_unlock(&C.lock);
     rebuild_state_save(&st);
 
     if (rc == 0) {

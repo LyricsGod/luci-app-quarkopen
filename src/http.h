@@ -17,6 +17,8 @@ typedef struct {
     int follow;
     int timeout_sec;
     int no_body;
+    /* 非空时 http_request() 会真正发出 "Content-Type: <值>" 请求头
+     * （extra_headers 里已经带 Content-Type 时以 extra_headers 为准，不重复发）。 */
     const char *content_type;
     /* 额外请求头，形如 "A: b\r\nC: d" */
     const char *extra_headers;

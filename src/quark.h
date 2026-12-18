@@ -97,6 +97,8 @@ void quark_cache_upsert(const char *parent_fid, const qfile *f);
 void quark_cache_invalidate(const char *parent_fid);
 /* 配置目录缓存：ttl 秒（0=不缓存）、limit 条数 */
 void quark_cache_config(int ttl_sec, int limit);
+/* 内存目录缓存字节上限（0=不限）；超限时从最旧的目录开始淘汰 */
+void quark_cache_set_mem_limit(int64_t max_bytes);
 /* 启动预热：把磁盘已缓存目录树加载进内存（只读磁盘，不打 API） */
 int quark_prewarm_cache(void);
 

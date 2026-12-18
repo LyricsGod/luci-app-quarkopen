@@ -35,8 +35,9 @@ config quarkopen 'quarkopen'
 	option read_ahead_kb '1024'
 
 	# ---- 磁盘缓存（主要给 Jellyfin 用）----
-	# 缓存根目录，务必放在大容量盘上，别放 /tmp（内存盘）
-	option cache_dir '/mnt/nvme0n1p5/quark-cache'
+	# 缓存根目录，务必放在大容量盘上，别放 /tmp（内存盘）或系统分区。
+	# 出厂留空 = 不落盘缓存（直连网盘）；要用就在「配置」页填一个大盘路径。
+	option cache_dir ''
 	# 缓存总容量上限（MB），0 = 不限制
 	option cache_max_mb '20480'
 	# 磁盘至少保留多少空闲（MB），低于此值停止写缓存

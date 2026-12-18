@@ -113,37 +113,87 @@
 
 	// 自动刷新：仿 KSpeeder 用 LuCI 的 XHR.poll 定时拉状态 JSON，
 	// 只更新变化的字段，不重载整页——不打断输入/下拉/确认弹层，无闪烁。
+	// 暂停时必须 XHR.stop()：只停 DOM 更新的话，服务端还是每 5 秒跑一次采集。
 	var qm_auto_on = true;
 	var qm_last_sig = '';
+	var qm_poll = null;            // XHR.poll 的返回值，暂停/恢复要用
+	var qm_reloading = false;      // 重建结束只整页刷新一次
+	var qm_was_running = <%=rebuild_running and "true" or "false"%>;
+
 	function qm_fmt(v) { return (v === undefined || v === null || v === '') ? '-' : String(v); }
+	function qm_set_text(id, v) {
+		var el = document.getElementById(id);
+		if (el) el.textContent = qm_fmt(v);
+	}
+	function qm_show(id, on) {
+		var el = document.getElementById(id);
+		if (el) el.style.display = on ? '' : 'none';
+	}
+
 	function qm_poll_status(x, st) {
 		if (!st || !qm_auto_on) return;
-		var sig = [st.mounted, st.pid, st.runtime, st.entrycount, st.cache_used_mb,
-		           st.rebuild_running, st.rebuild_done].join('|');
+		var running = (st.rebuild_running === true);
+		var sig = [st.mounted, st.pid, st.runtime, st.mem, st.cache_used_mb,
+		           st.cache_blocks, st.cache_dirs, st.rebuild_running, st.rebuild_op,
+		           st.rebuild_done, st.rebuild_files, st.rebuild_cur, st.rebuild_elapsed].join('|');
 		if (sig === qm_last_sig) return;   // 无变化，不重绘
 		qm_last_sig = sig;
 
-		var m = document.getElementById('qm_mount_state');
-		if (m) m.innerHTML = st.mounted
-			? '<span class="qm-ok">● <%:已挂载%></span>'
-			: '<span class="qm-bad">● <%:未挂载%></span>';
-		var e = document.getElementById('qm_entrycount');
-		if (e) e.textContent = qm_fmt(st.entrycount) + ' <%:项%>';
+		// 挂载状态：只改 className / textContent，绝不拼 innerHTML
+		// （后端/网盘可控数据一律 textContent，见 log.htm 同类改动）
+		var mf = document.getElementById('qm_mount_flag');
+		if (mf) {
+			mf.className = st.mounted ? 'qm-ok' : 'qm-bad';
+			mf.textContent = st.mounted ? '● <%:已挂载%>' : '● <%:未挂载%>';
+		}
 		var pr = document.getElementById('qm_proc');
-		if (pr) pr.textContent = (st.alive ? '<%:运行中%>' : '<%:已退出%>') + ' · <%:已运行%> ' + qm_fmt(st.runtime) + ' · <%:内存%> ' + qm_fmt(st.mem);
-		var cu = document.getElementById('qm_cache_used');
-		if (cu) cu.textContent = qm_fmt(st.cache_used_mb) + ' MB';
+		if (pr) pr.textContent = (st.pid ? 'PID ' + st.pid + ' · ' : '') +
+			(st.alive ? '<%:运行中%>' : '<%:已退出%>') + ' · <%:已运行%> ' + qm_fmt(st.runtime) +
+			' · <%:内存%> ' + qm_fmt(st.mem);
+		qm_set_text('qm_cache_used', qm_fmt(st.cache_used_mb) + ' MB');
+		qm_set_text('qm_cache_blocks', st.cache_blocks);
+		qm_set_text('qm_cache_dirs', st.cache_dirs);
 		var t = document.getElementById('qm_poll_time');
 		if (t) t.textContent = new Date().toLocaleTimeString();
+
+		// 重建进度区块：以前是静态 HTML，重建结束后仍显示"进行中"、按钮一直消失。
+		// 字段名与 controller 的 action_status_json 返回的一一对应。
+		qm_show('qm_rb_running', running);
+		qm_show('qm_rb_finished', !running && st.rebuild_done !== undefined && st.rebuild_done !== null);
+		qm_show('qm_rb_progress_btns', running);
+		qm_show('qm_rb_actions', !running);
+		if (running) {
+			qm_set_text('qm_rb_op', st.rebuild_op || '<%:刷新%>');
+			qm_set_text('qm_rb_done', st.rebuild_done);
+			qm_set_text('qm_rb_files', st.rebuild_files);
+			qm_set_text('qm_rb_elapsed', st.rebuild_elapsed);
+			var cur = st.rebuild_cur || '';
+			qm_set_text('qm_rb_cur', cur);
+			qm_show('qm_rb_cur_row', cur !== '');
+		}
+		// running 由 true 变 false：整页刷新一次，恢复按钮并显示最终结果
+		if (qm_was_running && st.rebuild_running === false && !qm_reloading) {
+			qm_reloading = true;
+			setTimeout(function() { location.reload(); }, 800);
+		}
+		qm_was_running = running;
 	}
 	function qm_auto_toggle(btn) {
 		qm_auto_on = !qm_auto_on;
 		btn.value = qm_auto_on ? '<%:暂停自动刷新%>' : '<%:恢复自动刷新%>';
 		var hint = document.getElementById('qm_auto_hint');
 		if (hint) hint.textContent = qm_auto_on ? '<%:每 5 秒自动刷新%>' : '<%:自动刷新已暂停%>';
+		if (qm_auto_on) {
+			qm_last_sig = '';
+			qm_poll = XHR.poll(5, '<%=url("admin/nas/quarkopen/status_json")%>', null, qm_poll_status);
+		} else if (qm_poll) {
+			// 真正停掉轮询：否则服务端每 5 秒还是跑一次采集
+			XHR.stop(qm_poll);
+			qm_poll = null;
+		}
 	}
 	window.addEventListener('load', function() {
-		XHR.poll(5, '<%=url("admin/nas/quarkopen/status_json")%>', null, qm_poll_status);
+		qm_poll = XHR.poll(5, '<%=url("admin/nas/quarkopen/status_json")%>', null, qm_poll_status);
 		var btn = document.getElementById('qm_auto_btn');
 		if (btn) btn.onclick = function() { qm_auto_toggle(this); };
 	});
@@ -167,12 +217,12 @@
 			<div class="qm-label"><%:挂载状态%></div>
 			<div class="qm-value" id="qm_mount_state">
 				<% if mounted then %>
-					<span class="qm-ok">● <%:已挂载%></span>
+					<span class="qm-ok" id="qm_mount_flag">● <%:已挂载%></span>
 					<span class="qm-sub" style="display:inline">
 						<%=pcdata(fstype)%><% if ro then %>，<%:只读%><% else %>，<%:可读写%><% end %>
 					</span>
 				<% else %>
-					<span class="qm-bad">● <%:未挂载%></span>
+					<span class="qm-bad" id="qm_mount_flag">● <%:未挂载%></span>
 				<% end %>
 			</div>
 		</div>
@@ -320,8 +370,8 @@
 					<span class="qm-sub" style="display:inline">/ <%=pcdata(cache_max_mb)%> MB <%:上限%></span>
 				<% end %>
 				<span class="qm-sub" style="display:inline">
-					· <%=pcdata(cache_blocks)%> <%:个数据块%>
-					· <%=pcdata(cache_dirs)%> <%:个目录%>
+					· <span id="qm_cache_blocks"><%=pcdata(cache_blocks)%></span> <%:个数据块%>
+					· <span id="qm_cache_dirs"><%=pcdata(cache_dirs)%></span> <%:个目录%>
 				</span>
 			</div>
 		</div>
@@ -342,25 +392,29 @@
 			</div>
 		</div>
 
-		<% if rebuild_running then %>
-		<div class="qm-row">
+		<!--
+			重建进度：服务端首屏渲染；轮询时由 qm_poll_status 用 textContent 同步
+			（rebuild_running / rebuild_op / rebuild_done / rebuild_files /
+			rebuild_cur / rebuild_elapsed，字段名与 status_json 返回的一致）。
+			两个区块常驻 DOM 用 display 切换——以前整块是静态 HTML，重建结束后
+			页面仍显示"进行中"，操作按钮也一直不恢复。
+		-->
+		<div class="qm-row" id="qm_rb_running" style="<% if not rebuild_running then %>display:none<% end %>">
 			<div class="qm-label"><%:重建进度%></div>
 			<div class="qm-value">
-				<span style="color:#e67e22;font-weight:bold">● <%=pcdata(rebuild_op ~= "" and rebuild_op or "刷新")%> <%:进行中%></span>
+				<span style="color:#e67e22;font-weight:bold">● <span id="qm_rb_op"><%=pcdata(rebuild_op ~= "" and rebuild_op or "刷新")%></span> <%:进行中%></span>
 				<span class="qm-sub" style="display:inline">
-					<%:已缓存%> <%=pcdata(rebuild_done)%> <%:个目录%>
-					· <%:已遍历%> <%=pcdata(rebuild_files)%> <%:项%>
-					· <%:已用时%> <%=pcdata(rebuild_elapsed)%> <%:秒%>
+					<%:已缓存%> <span id="qm_rb_done"><%=pcdata(rebuild_done or "0")%></span> <%:个目录%>
+					· <%:已遍历%> <span id="qm_rb_files"><%=pcdata(rebuild_files or "0")%></span> <%:项%>
+					· <%:已用时%> <span id="qm_rb_elapsed"><%=pcdata(rebuild_elapsed or "0")%></span> <%:秒%>
 				</span>
-				<% if rebuild_cur and rebuild_cur ~= "" then %>
-					<div class="qm-sub" style="word-break:break-all">
-						<%:当前%>: <%=pcdata(rebuild_cur)%>
-					</div>
-				<% end %>
+				<div class="qm-sub" id="qm_rb_cur_row" style="word-break:break-all;<% if not (rebuild_cur and rebuild_cur ~= "") then %>display:none<% end %>">
+					<%:当前%>: <span id="qm_rb_cur"><%=pcdata(rebuild_cur or "")%></span>
+				</div>
 			</div>
 		</div>
-		<% elseif rebuild_done then %>
-		<div class="qm-row">
+
+		<div class="qm-row" id="qm_rb_finished" style="<% if rebuild_running or not rebuild_done then %>display:none<% end %>">
 			<div class="qm-label"><%:上次操作%></div>
 			<div class="qm-value">
 				<span style="color:#0a0;font-weight:bold">✓ <%=pcdata(rebuild_op ~= "" and rebuild_op or "刷新")%> <%:已完成%></span>
@@ -370,28 +424,26 @@
 					</span>
 				<% end %>
 				<span class="qm-sub" style="display:inline">
-					<%=pcdata(rebuild_done)%> <%:个目录%>
+					<%=pcdata(rebuild_done or "0")%> <%:个目录%>
 					<% if rebuild_updated and rebuild_updated ~= "0" then %>
 						（<%:更新%> <%=pcdata(rebuild_updated)%><% if rebuild_unchanged and rebuild_unchanged ~= "0" then %>，<%:未变%> <%=pcdata(rebuild_unchanged)%><% end %>）
 					<% elseif rebuild_unchanged and rebuild_unchanged ~= "0" then %>
 						（<%:全部未变%>）
 					<% end %>
-					· <%=pcdata(rebuild_files)%> <%:个文件项%>
+					· <%=pcdata(rebuild_files or "0")%> <%:个文件项%>
 					<% if rebuild_failed and rebuild_failed ~= "0" then %>
 						· <span style="color:#c00"><%=pcdata(rebuild_failed)%> <%:个失败%></span>
 					<% end %>
-					· <%:耗时%> <%=pcdata(rebuild_elapsed)%> <%:秒%>
+					· <%:耗时%> <%=pcdata(rebuild_elapsed or "0")%> <%:秒%>
 				</span>
 			</div>
 		</div>
-		<% end %>
 
-		<% if rebuild_running then %>
-		<div class="qm-block">
+		<div class="qm-block" id="qm_rb_progress_btns" style="<% if not rebuild_running then %>display:none<% end %>">
 			<input type="button" class="cbi-button" value="<%:刷新进度%>"
 				onclick="window.location.reload()" />
 		</div>
-		<% else %>
+		<div id="qm_rb_actions" style="<% if rebuild_running then %>display:none<% end %>">
 
 		<div class="qm-row">
 			<div class="qm-label"><%:按层级刷新%></div>
@@ -410,8 +462,13 @@
 				<%:路径%>
 				<select id="qm_path" style="width:auto;max-width:18em">
 					<option value="/">/ <%:（根目录）%></option>
-					<% if saved_paths then for _, p in ipairs(saved_paths) do %>
-						<option value="<%=pcdata(p)%>"><%=pcdata(p)%></option>
+					<!--
+						value 必须是纯路径：配置里存的是 "<路径> <层数>"，整串当路径传给
+						后端 refreshlayers 会 100% 失败。显示仍带层数，拆分在 controller
+						的 split_path_layers 里做（与后端 refreshsaved 的规则一致）。
+					-->
+					<% if saved_path_opts then for _, p in ipairs(saved_path_opts) do %>
+						<option value="<%=pcdata(p.value)%>"><%=pcdata(p.label)%></option>
 					<% end end %>
 				</select>
 				<input type="button" class="cbi-button cbi-button-apply" value="<%:开始刷新%>"
@@ -445,12 +502,15 @@
 					onclick="qm_ask('<%:将递归遍历整个网盘的所有目录并缓存，几百个目录需要几分钟，请求量大可能触发网盘限流。确定开始？%>', function(){ qm_post('<%=url('admin/nas/quarkopen/cacherefresh')%>', true); })" />
 				<input type="button" class="cbi-button cbi-button-reset" value="<%:清空缓存%>"
 					onclick="qm_ask('<%:确定清空全部缓存？已缓存的视频块会被删除。%>', function(){ qm_post('<%=url('admin/nas/quarkopen/cachepurge')%>'); })" />
+				<input type="button" class="cbi-button cbi-button-reset" value="<%:释放文件块缓存%>"
+					onclick="qm_ask('<%:确定释放全部文件块缓存？已缓存的视频块会被删除（目录缓存保留），之后播放会重新从网盘下载。%>', function(){ qm_post('<%=url('admin/nas/quarkopen/cachepurge_blocks')%>'); })" />
 				<div class="qm-sub">
-					<%:全盘重建会遍历所有目录，耗时较长且请求量大（可能触发网盘限流）；日常用上面的按层刷新即可。%>
+					<%:全盘重建会遍历所有目录，耗时较长且请求量大（可能触发网盘限流）；日常用上面的按层刷新即可。%><br />
+					<%:「释放文件块缓存」只删已下载的视频块、保留目录列表缓存；「清空缓存」连目录缓存一起清掉。%>
 				</div>
 			</div>
 		</div>
-		<% end %>
+		</div>
 		<% else %>
 		<div class="qm-row">
 			<div class="qm-value">

@@ -5,6 +5,78 @@ LuCI - 夸克网盘挂载（quarkopen）
 
 local m, s, o
 
+local http      = require "luci.http"
+local datatypes = require "luci.cbi.datatypes"
+
+-- ============================================================ 路径校验
+-- 规则：绝对路径、不含空格 / .. / 控制字符；挂载点不得是系统目录，
+-- 缓存目录不得是挂载点本身或它的子目录（否则缓存会写进 FUSE 挂载点里）。
+--
+-- 注意：这台固件的 LuCI（ucode 桥接版 cbi.lua）里 AbstractValue.validate 只跑
+-- datatype，不会调用 o.validate 钩子。所以除了挂 o.validate（老版本 LuCI 用），
+-- 还把规则注册成 datatype，两条路都能真正拦住非法值。
+local FORBIDDEN_MOUNT = { "/", "/etc", "/usr", "/bin", "/sbin", "/lib",
+	"/proc", "/sys", "/dev", "/boot", "/overlay", "/rom" }
+
+local function strip_tail_slash(p)
+	while p:sub(-1) == "/" and #p > 1 do p = p:sub(1, -2) end
+	return p
+end
+
+-- 返回 nil 表示通过，返回字符串表示错误信息
+local function check_path(v, kind)
+	if type(v) ~= "string" or v == "" then
+		return translate("不能为空")
+	end
+	if v:sub(1, 1) ~= "/" then
+		return translate("必须是绝对路径（以 / 开头）")
+	end
+	if v:match("%s") then
+		return translate("路径不能包含空格")
+	end
+	if v:find("..", 1, true) then
+		return translate("路径不能包含 ..")
+	end
+	if v:match("[%c\127]") then
+		return translate("路径不能包含控制字符")
+	end
+	local p = strip_tail_slash(v)
+	if kind == "mountpoint" then
+		for _, b in ipairs(FORBIDDEN_MOUNT) do
+			if p == b or (b ~= "/" and p:sub(1, #b + 1) == b .. "/") then
+				return translate("不能把挂载点设在系统目录：") .. b
+			end
+		end
+	elseif kind == "cache_dir" then
+		-- 挂载点优先取本次表单提交的值（用户可能同时改了挂载点和缓存目录）
+		local mp = http.formvalue("cbid.quarkopen.quarkopen.mountpoint")
+		if not mp or mp == "" then
+			local ok, uci = pcall(require, "luci.model.uci")
+			if ok and uci then
+				local ok2, val = pcall(function()
+					return uci.cursor():get("quarkopen", "quarkopen", "mountpoint")
+				end)
+				if ok2 and type(val) == "string" then mp = val end
+			end
+		end
+		if type(mp) == "string" and mp ~= "" then
+			local mm = strip_tail_slash(mp)
+			if p == mm or p:sub(1, #mm + 1) == mm .. "/" then
+				return translate("缓存目录不能是挂载点本身或它的子目录")
+			end
+		end
+	end
+	return nil
+end
+
+-- 注册成 datatype：返回 true/false
+datatypes.qm_mountpoint = function(val)
+	return check_path(val, "mountpoint") == nil
+end
+datatypes.qm_cache_dir = function(val)
+	return check_path(val, "cache_dir") == nil
+end
+
 m = Map("quarkopen", translate("夸克网盘挂载"),
 	translate("通过夸克网盘开放 API 直接挂载到本地（自研 FUSE 实现，不依赖 rclone / OpenList）。" ..
 		"填好凭据后到「运行状态」页点「挂载」即可。"))
@@ -66,7 +138,13 @@ s.anonymous = false
 o = s:option(Value, "mountpoint", translate("挂载点"))
 o.default = "/mnt/quark"
 o.rmempty = false
-o.description = translate("本地目录，必须存在或由程序自动创建。别填已经挂载了东西的目录。")
+o.datatype = "qm_mountpoint"
+o.validate = function(self, value, section)
+	return check_path(value, "mountpoint")
+end
+o.description = translate("本地目录，必须存在或由程序自动创建。别填已经挂载了东西的目录。" ..
+	"必须是绝对路径，不能含空格 / .. / 控制字符，也不能是 / 或 /etc /usr /bin /sbin /lib " ..
+	"/proc /sys /dev /boot /overlay /rom（及其子目录）。")
 
 o = s:option(Value, "root_folder_id", translate("根目录 FID"))
 o.default = "0"
@@ -121,21 +199,21 @@ o = s:option(Value, "dir_cache_size", translate("内存缓存目录数"),
 		"大内存机器建议调大（如 4096 或更大），目录访问全部内存命中，无需读盘。" ..
 		"默认 4096。"))
 o.default = "4096"
-o.datatype = "uinteger"
+o.datatype = "range(0,1048576)"
 o:depends("dir_cache_persist", "1")
 
 o = s:option(Value, "dir_cache_ttl_hours", translate("有效期（小时）"),
-	translate("内存与磁盘目录缓存共用的有效期。超过这个时间自动刷新，" ..
-		"避免看到过期文件列表。填 0 表示永不过期（只能手动刷新）。"))
+	translate("磁盘目录缓存的有效期。超过这个时间自动刷新，避免看到过期文件列表。" ..
+		"填 0 表示磁盘目录缓存不过期（只能手动刷新），内存目录缓存改按「查找缓存（秒）」过期。"))
 o.default = "72"
-o.datatype = "uinteger"
+o.datatype = "range(0,8760)"
 o:depends("dir_cache_persist", "1")
 
 o = s:option(Value, "dir_cache_poll_min", translate("自动轮询（分钟）"),
 	translate("每隔这么久自动刷新一次根目录。填 0 关闭轮询——" ..
 		"网盘文件变动不频繁时建议关闭，需要时在状态页手动刷新即可。"))
 o.default = "0"
-o.datatype = "uinteger"
+o.datatype = "range(0,10080)"
 o:depends("dir_cache_persist", "1")
 
 o = s:option(Value, "cache_ttl", translate("查找缓存（秒）"),
@@ -143,7 +221,7 @@ o = s:option(Value, "cache_ttl", translate("查找缓存（秒）"),
 		"内存目录缓存的有效期跟随上面的「有效期（小时）」，" ..
 		"这里只在该有效期设为 0 时作为兜底。一般保持默认即可。"))
 o.default = "15"
-o.datatype = "uinteger"
+o.datatype = "range(0,86400)"
 
 -- ---------------------------------------------------------------- 文件块缓存
 o = s:option(Flag, "file_cache_enable", translate("启用文件块缓存"),
@@ -157,7 +235,7 @@ o = s:option(Value, "file_cache_block_kb", translate("块大小（KB）"),
 		"太小请求次数多、容易卡；太大首次起播等待久。改这个值会让旧缓存失效，" ..
 		"需到状态页手动重建文件缓存。"))
 o.default = "8192"
-o.datatype = "uinteger"
+o.datatype = "range(64,65536)"
 o:depends("file_cache_enable", "1")
 
 o = s:option(Value, "prefetch_blocks", translate("顺序预读（块数）"),
@@ -165,46 +243,51 @@ o = s:option(Value, "prefetch_blocks", translate("顺序预读（块数）"),
 		"若干块取回缓存（4 线程并发，实测并发带宽约 19MB/s），起播和拖动后更连贯。" ..
 		"默认 8 块（64MB）。拖动进度条（随机读）会自动跳过，不浪费流量。填 0 关闭。"))
 o.default = "8"
-o.datatype = "uinteger"
+o.datatype = "range(0,64)"
 o:depends("file_cache_enable", "1")
 
 -- ---------------------------------------------------------------- 容量控制
 o = s:option(Value, "cache_dir", translate("缓存目录"),
 	translate("必须放在大容量硬盘上，不要用 /tmp（内存盘）或系统分区。" ..
-		"目录不存在会自动创建。留空则完全关闭缓存，直连网盘。"))
-o.default = "/mnt/nvme0n1p5/quark-cache"
+		"目录不存在会自动创建。留空则完全关闭缓存，直连网盘。" ..
+		"必须是绝对路径，不能含空格 / .. / 控制字符，也不能是挂载点本身或它的子目录。"))
+o.default = ""
+o.datatype = "qm_cache_dir"
+o.validate = function(self, value, section)
+	return check_path(value, "cache_dir")
+end
 
 o = s:option(Value, "cache_max_mb", translate("容量上限（MB）"),
 	translate("缓存总占用达到这个值后，按最久未使用顺序自动删除旧块。" ..
 		"填 0 表示不限制（不建议，可能占满硬盘）。"))
 o.default = "20480"
-o.datatype = "uinteger"
+o.datatype = "range(0,10485760)"
 
 o = s:option(Value, "cache_min_free_mb", translate("磁盘保留空间（MB）"),
 	translate("磁盘剩余空间低于此值时停止写入缓存，防止把盘塞满。" ..
 		"这是第二道保险，与上面的容量上限同时生效。"))
 o.default = "2048"
-o.datatype = "uinteger"
+o.datatype = "range(0,10485760)"
 
 o = s:option(Value, "cache_evict_mb", translate("满后批量释放（MB）"),
 	translate("缓存达到容量上限时，一次性按最久未使用顺序释放这么多空间，" ..
 		"例如 5120（5GB）。避免每次只删一两个块导致频繁淘汰抖动。" ..
 		"填 0 表示只释放到刚好满足本次写入。"))
 o.default = "5120"
-o.datatype = "uinteger"
+o.datatype = "range(0,10485760)"
 
 -- ---------------------------------------------------------------- 其他
 o = s:option(Value, "attr_timeout", translate("属性缓存（秒）"),
 	translate("内核缓存文件属性的时间，调大后 ls 更快。这是 FUSE 层参数，" ..
 		"与上面的缓存目录无关，一般不用改。"))
 o.default = "60"
-o.datatype = "uinteger"
+o.datatype = "range(0,86400)"
 
 o = s:option(Value, "read_ahead_kb", translate("FUSE 预读窗口（KB）"),
 	translate("告诉内核单次预读多大。实际读块大小由上面的「块大小」决定，" ..
 		"这里一般不用改。"))
 o.default = "1024"
-o.datatype = "uinteger"
+o.datatype = "range(0,65536)"
 
 -- ============================================================ 按层刷新
 s = m:section(NamedSection, "quarkopen", "quarkopen", translate("按层刷新"),
@@ -215,7 +298,7 @@ s.anonymous = false
 
 o = s:option(Value, "refresh_layers", translate("默认刷新层数"))
 o.default = "2"
-o.datatype = "uinteger"
+o.datatype = "range(0,64)"
 o.description = translate("「按层级刷新」默认往下刷几层。2 表示根目录 + 第一层子目录。" ..
 	"填 0 表示不限层数（等同全盘重建）。")
 

@@ -68,11 +68,25 @@ size_t cache_block_size(void);
  * offset 会对齐到块边界。 */
 int cache_file_read(const char *fid, int64_t offset, char *buf, size_t want);
 
+/* 同 cache_file_read，但带文件总大小：会校验磁盘上的块大小是否等于期望值
+ * （整块 = block_size，末块 = file_size - 块起点），不符则删除坏块并按未命中处理。
+ * file_size < 0 表示未知（不做校验）。 */
+int cache_file_read_ex(const char *fid, int64_t offset, char *buf, size_t want,
+                       int64_t file_size);
+
 /* 某个块是否已完整缓存（供后台预读做二次检查，避免重复下载） */
 int cache_file_has(const char *fid, int64_t block_index);
 
+/* 同 cache_file_has，带文件总大小做完整性校验（残缺块不算命中，会被删除）。 */
+int cache_file_has_ex(const char *fid, int64_t block_index, int64_t file_size);
+
 /* 把一个块写入缓存。返回 0 成功；-1 表示未写（容量不足或未启用）。 */
 int cache_file_write(const char *fid, int64_t block_index, const char *data, size_t len);
+
+/* 同 cache_file_write，带文件总大小：只接受大小等于期望值的完整块，
+ * 半截块直接拒绝（返回 -1），避免残缺块被当成完整块长期命中。 */
+int cache_file_write_ex(const char *fid, int64_t block_index, const char *data, size_t len,
+                        int64_t file_size);
 
 /* 让某文件的全部块失效 */
 void cache_file_invalidate(const char *fid);
@@ -88,6 +102,12 @@ void cache_stats(int64_t *bytes, int *files, int64_t *dir_entries);
 
 /* 手动清空全部缓存；返回释放的字节数 */
 int64_t cache_purge(void);
+
+/* 只释放文件块缓存（所有 files_* 目录），保留目录缓存（.idx）；返回释放的字节数 */
+int64_t cache_purge_blocks(void);
+
+/* 只清空目录缓存（.idx）并同步清掉内存目录缓存，文件块缓存保留；返回释放的字节数 */
+int64_t cache_purge_dirs(void);
 
 /* ------------------------------------------------------------ 后台维护 */
 /* 启动轮询线程：按 dir_cache_poll_min 周期刷新目录缓存，

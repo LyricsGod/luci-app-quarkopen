@@ -4,6 +4,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,10 +20,15 @@ static FILE *g_logfp = NULL;
 static int g_log_ready = 0;
 static char g_log_path[256] = "";
 static long g_log_max_bytes = 0;   /* 0=不限 */
+/* 日志锁：qm_logf / 轮转 / qm_log_set_file_ex 可能来自不同线程。
+ * 轮转会 fclose(g_logfp) 再重开，不加锁时别的线程可能正在往一个已关闭的 FILE* 里
+ * fprintf（use-after-free）。所有碰 g_logfp 的路径都必须持锁。 */
+static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* 日志超限截断：保留文件后半部分（最新日志），避免无限增长。
- * 用临时文件重写，失败则跳过本次截断，不影响主流程。 */
-static void log_truncate_if_needed(void)
+ * 用临时文件重写，失败则跳过本次截断，不影响主流程。
+ * 调用方必须已持有 g_log_lock。 */
+static void log_truncate_if_needed_locked(void)
 {
     struct stat st;
     FILE *fp;
@@ -71,6 +78,7 @@ qm_level qm_log_level(void) { return g_level; }
 
 void qm_log_set_file_ex(const char *path, int max_kb)
 {
+    pthread_mutex_lock(&g_log_lock);
     if (g_logfp && g_logfp != stderr) {
         fclose(g_logfp);
         g_logfp = NULL;
@@ -84,6 +92,7 @@ void qm_log_set_file_ex(const char *path, int max_kb)
             setvbuf(g_logfp, NULL, _IOLBF, 0);
     }
     g_log_ready = 1;
+    pthread_mutex_unlock(&g_log_lock);
 }
 
 void qm_log_set_file(const char *path)
@@ -94,6 +103,7 @@ void qm_log_set_file(const char *path)
 void qm_logf(qm_level lv, const char *fmt, ...)
 {
     static const char *names[] = { "E", "W", "I", "D" };
+    static unsigned int tick = 0;
     char ts[32];
     time_t now = time(NULL);
     struct tm tmv;
@@ -102,12 +112,12 @@ void qm_logf(qm_level lv, const char *fmt, ...)
 
     if (lv > g_level)
         return;
+
+    /* 从读 g_logfp 到 fflush 全程持锁（轮转会 fclose + 重开 g_logfp）。 */
+    pthread_mutex_lock(&g_log_lock);
     /* 每 16 条检查一次大小，避免每条都 stat */
-    {
-        static unsigned int tick = 0;
-        if ((++tick & 15) == 0)
-            log_truncate_if_needed();
-    }
+    if ((++tick & 15) == 0)
+        log_truncate_if_needed_locked();
     localtime_r(&now, &tmv);
     strftime(ts, sizeof(ts), "%m-%d %H:%M:%S", &tmv);
 
@@ -118,6 +128,7 @@ void qm_logf(qm_level lv, const char *fmt, ...)
     va_end(ap);
     fputc('\n', out);
     fflush(out);
+    pthread_mutex_unlock(&g_log_lock);
 }
 
 /* ------------------------------------------------------------------ 字符串 */
@@ -252,12 +263,28 @@ static void sb_grow(sbuf *b, size_t extra)
         return;
     if (b->len + extra + 1 <= b->cap)
         return;
+    /* 溢出保护：len+extra+1 回绕会让下面的翻倍循环死循环 */
+    if (extra > SIZE_MAX - b->len - 1) {
+        free(b->buf);
+        b->buf = NULL;
+        b->cap = 0;
+        b->len = 0;
+        return;
+    }
     ncap = b->cap;
     while (b->len + extra + 1 > ncap)
         ncap *= 2;
     nb = (char *)realloc(b->buf, ncap);
-    if (!nb)
+    if (!nb) {
+        /* realloc 失败：旧缓冲还在，但已经装不下这次写入。
+         * 必须把失败向上传播——直接释放并置空，让 sb_add/sb_addf 里的
+         * if (!b->buf) return 生效；否则旧代码会在没扩容的缓冲上越界写。 */
+        free(b->buf);
+        b->buf = NULL;
+        b->cap = 0;
+        b->len = 0;
         return;
+    }
     b->buf = nb;
     b->cap = ncap;
 }
@@ -300,6 +327,7 @@ void sb_addf(sbuf *b, const char *fmt, ...)
 
 char *sb_take(sbuf *b)
 {
+    /* 扩容失败（OOM）后 b->buf 已是 NULL，这里如实返回 NULL，调用方需容忍 */
     char *p = b->buf;
     b->buf = NULL;
     b->len = b->cap = 0;
@@ -389,6 +417,16 @@ int64_t now_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* 进程内时长计时：CLOCK_MONOTONIC，NTP 校时/回拨不会让它跳变。
+ * TTL、冷却、直链过期这些「多久算过期」的判断一律用它，不要用 now_ms()。 */
+int64_t mono_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return now_ms();     /* 理论上不会失败，兜底别返回 0 */
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 void sleep_ms(int ms)
 {
     struct timespec ts;
@@ -419,14 +457,16 @@ static char *uci_unquote(char *v)
 char *uci_get(const char *file, const char *section, const char *option)
 {
     FILE *fp;
-    char line[1024];
+    char *line = NULL;
+    size_t line_cap = 0;
     int in_section = 0;
     char *result = NULL;
 
     fp = fopen(file, "r");
     if (!fp)
         return NULL;
-    while (fgets(line, sizeof(line), fp)) {
+    /* 用 getline 动态读整行：超长行（长 token / 长路径）不会被截成两行误解析 */
+    while (getline(&line, &line_cap, fp) != -1) {
         char *p = line;
         char *kw;
         str_trim(p);
@@ -469,6 +509,7 @@ char *uci_get(const char *file, const char *section, const char *option)
             }
         }
     }
+    free(line);
     fclose(fp);
     return result;
 }
@@ -478,14 +519,15 @@ int uci_get_list(const char *file, const char *section, const char *option,
                  uci_list_cb cb, void *user)
 {
     FILE *fp;
-    char line[1024];
+    char *line = NULL;
+    size_t line_cap = 0;
     int in_section = 0;
     int count = 0;
 
     fp = fopen(file, "r");
     if (!fp)
         return 0;
-    while (fgets(line, sizeof(line), fp)) {
+    while (getline(&line, &line_cap, fp) != -1) {
         char *p = line;
         char *kw;
         str_trim(p);
@@ -533,8 +575,57 @@ int uci_get_list(const char *file, const char *section, const char *option,
             }
         }
     }
+    free(line);
     fclose(fp);
     return count;
+}
+
+/* 配置文件里是否存在指定 section：1=有，0=没有，-1=文件打不开 */
+static int uci_has_section(const char *file, const char *section)
+{
+    FILE *fp;
+    char *line = NULL;
+    size_t line_cap = 0;
+    int found = 0;
+
+    fp = fopen(file, "r");
+    if (!fp)
+        return -1;
+    while (getline(&line, &line_cap, fp) != -1) {
+        char *p = line;
+        char *kw;
+        char *type;
+        char *name;
+        str_trim(p);
+        if (!*p || *p == '#')
+            continue;
+        kw = strtok(p, " \t");
+        if (!kw || strcmp(kw, "config") != 0)
+            continue;
+        type = strtok(NULL, " \t");
+        name = strtok(NULL, " \t");
+        if (!section) {
+            found = 1;
+            break;
+        }
+        if (type && strcmp(type, section) == 0) {
+            found = 1;
+            break;
+        }
+        if (name) {
+            char *q = name;
+            size_t n = strlen(q);
+            if (n >= 2 && (q[0] == '\'' || q[0] == '"'))
+                q[n - 1] = '\0', q++;
+            if (strcmp(q, section) == 0) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    free(line);
+    fclose(fp);
+    return found;
 }
 
 /* ------------------------------------------------------------------ 配置 */
@@ -595,6 +686,73 @@ static void collect_refresh_path(const char *value, void *user)
     c->refresh_count++;
 }
 
+/* 解析整数配置：必须是纯数字（首尾空白允许），否则按 0 处理并告警。
+ * 溢出 int 时先钳到 INT_MIN/INT_MAX，具体取值范围再由 qm_config_validate 钳。 */
+static int parse_int_str(const char *name, const char *s)
+{
+    char *end = NULL;
+    long n;
+
+    if (!s || !*s) {
+        LOGW("配置 %s 为空，按 0 处理", name);
+        return 0;
+    }
+    errno = 0;
+    n = strtol(s, &end, 10);
+    if (end == s) {
+        LOGW("配置 %s=%s 不是数字，按 0 处理", name, s);
+        return 0;
+    }
+    while (end && *end && isspace((unsigned char)*end))
+        end++;
+    if (end && *end) {
+        LOGW("配置 %s=%s 不是纯数字，按 0 处理", name, s);
+        return 0;
+    }
+    if (errno == ERANGE || n > INT_MAX || n < INT_MIN) {
+        LOGW("配置 %s=%s 超出 int 范围，已钳制", name, s);
+        n = n > 0 ? INT_MAX : INT_MIN;
+    }
+    return (int)n;
+}
+
+/* 越界钳制（不拒绝启动，只告警） */
+static void cfg_clamp(int *v, int lo, int hi, const char *name)
+{
+    if (*v < lo) {
+        LOGW("配置 %s=%d 小于下限 %d，已钳制为 %d", name, *v, lo, lo);
+        *v = lo;
+    } else if (*v > hi) {
+        LOGW("配置 %s=%d 超过上限 %d，已钳制为 %d", name, *v, hi, hi);
+        *v = hi;
+    }
+}
+
+/* 数值范围校验：越界一律钳制 + LOGW，保证传给 fs.c / cache.c 的值是安全区间。
+ * 特别注意 cache_ttl / attr_timeout 必须 >= 0：fs.c 会把它们当 uint64 传给内核，
+ * 负值会变成「永久缓存」。 */
+static void qm_config_validate(qm_config *c)
+{
+    cfg_clamp(&c->cache_ttl, 0, 86400, "cache_ttl");
+    cfg_clamp(&c->attr_timeout, 0, 86400, "attr_timeout");
+    cfg_clamp(&c->dir_cache_size, 0, 1048576, "dir_cache_size");
+    cfg_clamp(&c->read_ahead_kb, 0, 65536, "read_ahead_kb");
+    cfg_clamp(&c->cache_max_mb, 0, INT_MAX, "cache_max_mb");
+    cfg_clamp(&c->cache_min_free_mb, 0, INT_MAX, "cache_min_free_mb");
+    cfg_clamp(&c->cache_evict_mb, 0, INT_MAX, "cache_evict_mb");
+    cfg_clamp(&c->mem_cache_mb, 0, INT_MAX, "mem_cache_mb");
+    cfg_clamp(&c->file_cache_mb, 0, INT_MAX, "file_cache_mb");
+    cfg_clamp(&c->dir_cache_ttl_hours, 0, 8760, "dir_cache_ttl_hours");
+    cfg_clamp(&c->dir_cache_poll_min, 0, 10080, "dir_cache_poll_min");
+    cfg_clamp(&c->file_cache_block_kb, 64, 65536, "file_cache_block_kb");
+    cfg_clamp(&c->prefetch_blocks, 0, 64, "prefetch_blocks");
+    cfg_clamp(&c->fuse_workers, 1, 64, "fuse_workers");
+    cfg_clamp(&c->prefetch_workers, 1, 32, "prefetch_workers");
+    cfg_clamp(&c->log_max_kb, 0, 1048576, "log_max_kb");
+    cfg_clamp(&c->refresh_layers, 0, 64, "refresh_layers");
+    cfg_clamp(&c->max_upload_mb, 0, INT_MAX, "max_upload_mb");
+}
+
 int qm_config_load_uci(qm_config *c, const char *path)
 {
     const char *sec = "quarkopen";
@@ -614,65 +772,70 @@ int qm_config_load_uci(qm_config *c, const char *path)
     v = uci_get(path, sec, "log_file");          copy_opt(c->log_file, sizeof(c->log_file), v);
     v = uci_get(path, sec, "log_level");         copy_opt(c->log_level, sizeof(c->log_level), v);
     v = uci_get(path, sec, "log_max_kb");
-    if (v) { c->log_max_kb = atoi(v); free(v); }
+    if (v) { c->log_max_kb = parse_int_str("log_max_kb", v); free(v); }
     v = uci_get(path, sec, "state_file");        copy_opt(c->state_file, sizeof(c->state_file), v);
     v = uci_get(path, sec, "user_agent");        copy_opt(c->user_agent, sizeof(c->user_agent), v);
 
     v = uci_get(path, sec, "use_online_api");
-    if (v) { c->use_online_api = atoi(v); free(v); }
+    if (v) { c->use_online_api = parse_int_str("use_online_api", v); free(v); }
     v = uci_get(path, sec, "allow_other");
-    if (v) { c->allow_other = atoi(v); free(v); }
+    if (v) { c->allow_other = parse_int_str("allow_other", v); free(v); }
     v = uci_get(path, sec, "allow_write");
-    if (v) { c->allow_write = atoi(v); free(v); }
+    if (v) { c->allow_write = parse_int_str("allow_write", v); free(v); }
     v = uci_get(path, sec, "read_only");
-    if (v) { c->read_only = atoi(v); free(v); }
+    if (v) { c->read_only = parse_int_str("read_only", v); free(v); }
     v = uci_get(path, sec, "debug");
-    if (v) { c->debug = atoi(v); free(v); }
+    if (v) { c->debug = parse_int_str("debug", v); free(v); }
     v = uci_get(path, sec, "cache_ttl");
-    if (v) { c->cache_ttl = atoi(v); free(v); }
+    if (v) { c->cache_ttl = parse_int_str("cache_ttl", v); free(v); }
     v = uci_get(path, sec, "attr_timeout");
-    if (v) { c->attr_timeout = atoi(v); free(v); }
+    if (v) { c->attr_timeout = parse_int_str("attr_timeout", v); free(v); }
     v = uci_get(path, sec, "dir_cache_size");
-    if (v) { c->dir_cache_size = atoi(v); free(v); }
+    if (v) { c->dir_cache_size = parse_int_str("dir_cache_size", v); free(v); }
     v = uci_get(path, sec, "read_ahead_kb");
-    if (v) { c->read_ahead_kb = atoi(v); free(v); }
+    if (v) { c->read_ahead_kb = parse_int_str("read_ahead_kb", v); free(v); }
     v = uci_get(path, sec, "mem_cache_mb");
-    if (v) { c->mem_cache_mb = atoi(v); free(v); }
+    if (v) { c->mem_cache_mb = parse_int_str("mem_cache_mb", v); free(v); }
     v = uci_get(path, sec, "cache_dir");         copy_opt(c->cache_dir, sizeof(c->cache_dir), v);
     v = uci_get(path, sec, "cache_max_mb");
-    if (v) { c->cache_max_mb = atoi(v); free(v); }
+    if (v) { c->cache_max_mb = parse_int_str("cache_max_mb", v); free(v); }
     v = uci_get(path, sec, "cache_min_free_mb");
-    if (v) { c->cache_min_free_mb = atoi(v); free(v); }
+    if (v) { c->cache_min_free_mb = parse_int_str("cache_min_free_mb", v); free(v); }
     v = uci_get(path, sec, "cache_evict_mb");
-    if (v) { c->cache_evict_mb = atoi(v); free(v); }
+    if (v) { c->cache_evict_mb = parse_int_str("cache_evict_mb", v); free(v); }
     v = uci_get(path, sec, "dir_cache_persist");
-    if (v) { c->dir_cache_persist = atoi(v); free(v); }
+    if (v) { c->dir_cache_persist = parse_int_str("dir_cache_persist", v); free(v); }
     v = uci_get(path, sec, "dir_cache_ttl_hours");
-    if (v) { c->dir_cache_ttl_hours = atoi(v); free(v); }
+    if (v) { c->dir_cache_ttl_hours = parse_int_str("dir_cache_ttl_hours", v); free(v); }
     v = uci_get(path, sec, "dir_cache_poll_min");
-    if (v) { c->dir_cache_poll_min = atoi(v); free(v); }
+    if (v) { c->dir_cache_poll_min = parse_int_str("dir_cache_poll_min", v); free(v); }
     v = uci_get(path, sec, "file_cache_enable");
-    if (v) { c->file_cache_enable = atoi(v); free(v); }
+    if (v) { c->file_cache_enable = parse_int_str("file_cache_enable", v); free(v); }
     v = uci_get(path, sec, "file_cache_mb");
-    if (v) { c->file_cache_mb = atoi(v); free(v); }
+    if (v) { c->file_cache_mb = parse_int_str("file_cache_mb", v); free(v); }
     v = uci_get(path, sec, "file_cache_block_kb");
-    if (v) { c->file_cache_block_kb = atoi(v); free(v); }
+    if (v) { c->file_cache_block_kb = parse_int_str("file_cache_block_kb", v); free(v); }
     v = uci_get(path, sec, "prefetch_blocks");
-    if (v) { c->prefetch_blocks = atoi(v); free(v); }
+    if (v) { c->prefetch_blocks = parse_int_str("prefetch_blocks", v); free(v); }
     v = uci_get(path, sec, "fuse_workers");
-    if (v) { c->fuse_workers = atoi(v); free(v); }
+    if (v) { c->fuse_workers = parse_int_str("fuse_workers", v); free(v); }
     v = uci_get(path, sec, "prefetch_workers");
-    if (v) { c->prefetch_workers = atoi(v); free(v); }
+    if (v) { c->prefetch_workers = parse_int_str("prefetch_workers", v); free(v); }
     v = uci_get(path, sec, "refresh_layers");
-    if (v) { c->refresh_layers = atoi(v); free(v); }
+    if (v) { c->refresh_layers = parse_int_str("refresh_layers", v); free(v); }
     v = uci_get(path, sec, "max_upload_mb");
-    if (v) { c->max_upload_mb = atoi(v); free(v); }
+    if (v) { c->max_upload_mb = parse_int_str("max_upload_mb", v); free(v); }
     /* 保存的刷新路径（UCI list） */
     c->refresh_count = 0;
     uci_get_list(path, sec, "refresh_path", collect_refresh_path, c);
 
+    /* 配置里根本没有 quarkopen section：所有 uci_get 都返回 NULL，全是默认值 */
+    if (uci_has_section(path, sec) == 0)
+        LOGW("配置 %s 里没有 quarkopen section，全部使用默认值", path);
+
     if (c->read_only)
         c->allow_write = 0;
+    qm_config_validate(c);
     return 0;
 }
 
@@ -684,7 +847,7 @@ int qm_config_load_env(qm_config *c)
     if (v && *v) snprintf(c->field, sizeof(c->field), "%s", v)
 #define ENVI(env, field)                        \
     v = getenv(env);                            \
-    if (v && *v) c->field = atoi(v)
+    if (v && *v) c->field = parse_int_str(env, v)
 
     ENVS("QM_REFRESH_TOKEN", refresh_token);
     ENVS("QM_ACCESS_TOKEN", access_token);
@@ -707,6 +870,7 @@ int qm_config_load_env(qm_config *c)
     ENVI("QM_CACHE_TTL", cache_ttl);
     if (c->read_only)
         c->allow_write = 0;
+    qm_config_validate(c);
     return 0;
 #undef ENVS
 #undef ENVI

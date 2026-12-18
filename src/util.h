@@ -55,6 +55,9 @@ int mkdir_p(const char *path, mode_t mode);
 
 /* ------------------------------------------------------------ 时间 */
 int64_t now_ms(void);
+/* 进程内时长计时（TTL / 冷却 / 直链过期等）：CLOCK_MONOTONIC，不受 NTP 校时跳变影响。
+ * now_ms() 仍是墙上时间（CLOCK_REALTIME），只用于落盘时间戳，不要拿它做时长。 */
+int64_t mono_ms(void);
 void sleep_ms(int ms);
 
 /* ------------------------------------------------------------ 配置 */

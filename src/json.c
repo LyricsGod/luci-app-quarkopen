@@ -78,6 +78,8 @@ static int hexval(char c)
 
 static void utf8_put(char **o, unsigned cp)
 {
+    if (cp == 0)
+        cp = 0xFFFD;   /* \u0000 会写出内嵌 NUL，把 C 字符串截断；换成 U+FFFD */
     if (cp < 0x80) {
         *(*o)++ = (char)cp;
     } else if (cp < 0x800) {
@@ -398,6 +400,10 @@ long long json_int(const jval *v, long long dflt)
 }
 
 /* ------------------------------------------------------------- 构造器 */
+/* jsb.first[] 只有 32 个槽：depth 达到这个上界后不再读写 first[]，避免越界写。
+ * depth 本身仍然照常增减——否则 open/close 的配对会错位，close 会多减一层。 */
+#define JSB_DEPTH_MAX 31
+
 void jsb_init(jsb *b)
 {
     b->cap = 512;
@@ -426,8 +432,16 @@ static void jsb_need(jsb *b, size_t extra)
         while (b->len + extra + 1 > ncap)
             ncap *= 2;
         nb = (char *)realloc(b->buf, ncap);
-        if (!nb)
+        if (!nb) {
+            /* realloc 失败时旧缓冲仍然有效：直接释放并置空，
+             * 让下面 jsb_putc/jsb_puts 的 if (!b->buf) return 真正生效。
+             * 以前是 return，调用方继续往旧缓冲里写 → 堆溢出。 */
+            free(b->buf);
+            b->buf = NULL;
+            b->cap = 0;
+            b->len = 0;
             return;
+        }
         b->buf = nb;
         b->cap = ncap;
     }
@@ -453,10 +467,12 @@ static void jsb_puts(jsb *b, const char *s)
 
 static void jsb_sep(jsb *b)
 {
-    if (!b->first[b->depth]) {
-        jsb_putc(b, ',');
+    if (b->depth < JSB_DEPTH_MAX) {
+        if (!b->first[b->depth]) {
+            jsb_putc(b, ',');
+        }
+        b->first[b->depth] = 0;
     }
-    b->first[b->depth] = 0;
 }
 
 void jsb_obj_open(jsb *b)
@@ -464,7 +480,7 @@ void jsb_obj_open(jsb *b)
     jsb_sep(b);
     jsb_putc(b, '{');
     b->depth++;
-    if (b->depth < 32)
+    if (b->depth < JSB_DEPTH_MAX)
         b->first[b->depth] = 1;
 }
 
@@ -480,7 +496,7 @@ void jsb_arr_open(jsb *b)
     jsb_sep(b);
     jsb_putc(b, '[');
     b->depth++;
-    if (b->depth < 32)
+    if (b->depth < JSB_DEPTH_MAX)
         b->first[b->depth] = 1;
 }
 
@@ -539,7 +555,8 @@ void jsb_key(jsb *b, const char *k)
         free(esc);
     }
     jsb_puts(b, "\":");
-    b->first[b->depth] = 1;
+    if (b->depth < JSB_DEPTH_MAX)
+        b->first[b->depth] = 1;
 }
 
 void jsb_str(jsb *b, const char *v)
@@ -576,5 +593,5 @@ void jsb_raw(jsb *b, const char *raw)
 
 const char *jsb_cstr(jsb *b)
 {
-    return b->buf ? b->buf : "";
+    return b->buf ? b->buf : "";   /* OOM 后 buf 为 NULL，返回空串而不是野指针 */
 }
