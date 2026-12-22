@@ -160,7 +160,7 @@ def parse_dirents(buf):
 
 def main():
     cfg = sys.argv[1] if len(sys.argv) > 1 else "_test/quarkopen"
-    binary = "./quarkopen"
+    binary = "./quarkopen/src/quarkopen"
     print("== 启动 quarkopen（FUSE 协议级联调）==")
     s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     env = dict(os.environ)

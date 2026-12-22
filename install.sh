@@ -13,7 +13,7 @@ DESTDIR="${DESTDIR:-}"
 PREFIX="${PREFIX:-/usr}"
 ETCDIR="${ETCDIR:-/etc}"
 
-BIN_SRC="./quarkopen"
+BIN_SRC="./quarkopen/src/quarkopen"
 BIN_DST="$DESTDIR$PREFIX/bin/quarkopen"
 
 LUA_CTRL_DST="$DESTDIR$PREFIX/lib/lua/luci/controller/quarkopen.lua"
@@ -104,7 +104,7 @@ chmod 0755 "$BIN_DST"
 say "  $BIN_DST"
 
 mkdir -p "$DESTDIR$ETCDIR/init.d"
-cp -f files/etc/init.d/quarkopen "$INIT_DST"
+cp -f quarkopen/files/quarkopen.init "$INIT_DST"
 chmod 0755 "$INIT_DST"
 say "  $INIT_DST"
 
@@ -112,7 +112,7 @@ mkdir -p "$DESTDIR$ETCDIR/config"
 if [ -f "$CONF_DST" ]; then
 	say "  $CONF_DST (已存在，保留原配置)"
 else
-	cp -f files/etc/config/quarkopen "$CONF_DST"
+	cp -f quarkopen/files/quarkopen.config "$CONF_DST"
 	chmod 0600 "$CONF_DST"
 	say "  $CONF_DST"
 fi
@@ -121,27 +121,27 @@ mkdir -p "$STATE_DIR"
 chmod 0700 "$STATE_DIR"
 
 mkdir -p "$(dirname "$LUA_CTRL_DST")"
-cp -f files/luci/controller/quarkopen.lua "$LUA_CTRL_DST"
+cp -f luci-app-quarkopen/luasrc/controller/quarkopen.lua "$LUA_CTRL_DST"
 chmod 0644 "$LUA_CTRL_DST"
 say "  $LUA_CTRL_DST"
 
 mkdir -p "$(dirname "$LUA_CBI_DST")"
-cp -f files/luci/model/cbi/quarkopen.lua "$LUA_CBI_DST"
+cp -f luci-app-quarkopen/luasrc/model/cbi/quarkopen.lua "$LUA_CBI_DST"
 chmod 0644 "$LUA_CBI_DST"
 say "  $LUA_CBI_DST"
 
 mkdir -p "$(dirname "$LUA_VIEW_DST")"
-cp -f files/luci/view/quarkopen/status.htm "$LUA_VIEW_DST"
+cp -f luci-app-quarkopen/luasrc/view/quarkopen/status.htm "$LUA_VIEW_DST"
 chmod 0644 "$LUA_VIEW_DST"
 say "  $LUA_VIEW_DST"
 
 mkdir -p "$(dirname "$LUA_LOGVIEW_DST")"
-cp -f files/luci/view/quarkopen/log.htm "$LUA_LOGVIEW_DST"
+cp -f luci-app-quarkopen/luasrc/view/quarkopen/log.htm "$LUA_LOGVIEW_DST"
 chmod 0644 "$LUA_LOGVIEW_DST"
 say "  $LUA_LOGVIEW_DST"
 
 mkdir -p "$(dirname "$ACL_DST")"
-cp -f files/luci/acl.d/luci-app-quarkopen.json "$ACL_DST"
+cp -f luci-app-quarkopen/root/usr/share/rpcd/acl.d/luci-app-quarkopen.json "$ACL_DST"
 chmod 0644 "$ACL_DST"
 say "  $ACL_DST"
 

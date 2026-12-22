@@ -1,9 +1,9 @@
 /* unit_test.c - 离线单元测试：哈希 / JSON / 路径 / URL 编码
  * 不联网、不需要凭据，CI 和交叉编译后都能直接跑。
  */
-#include "../src/hash.h"
-#include "../src/json.h"
-#include "../src/util.h"
+#include "../quarkopen/src/hash.h"
+#include "../quarkopen/src/json.h"
+#include "../quarkopen/src/util.h"
 
 #include <stdio.h>
 #include <stdlib.h>

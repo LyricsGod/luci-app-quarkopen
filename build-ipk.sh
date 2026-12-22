@@ -1,21 +1,27 @@
 #!/bin/sh
-# build-ipk.sh - 把 quarkopen 打包成 OpenWrt opkg 安装包（.ipk）
+# build-ipk.sh - 把 quarkopen 拆成两个 OpenWrt opkg 安装包（.ipk）
 #
-# .ipk 本质是一个 ar 归档，里面三个成员：
+#   quarkopen_<ver>-<rel>_<arch>.ipk       架构相关：二进制 + init/config
+#   luci-app-quarkopen_<ver>-<rel>_all.ipk 架构无关：LuCI 页面 + rpcd ACL
+#
+# .ipk 本质是一个 gzip 压缩的 tar，里面三个成员：
 #   debian-binary     固定内容 "2.0\n"
 #   control.tar.gz    control 元信息 + 安装/卸载脚本
 #   data.tar.gz       实际文件树（相对 /）
 #
 # 用法：
-#   ./build-ipk.sh                 按本机架构打包
+#   ./build-ipk.sh                 按本机架构打包（同时产出两个包）
 #   ARCH=aarch64_cortex-a53 ./build-ipk.sh   指定目标架构
 #   VERSION=1.1.0 ./build-ipk.sh    指定版本
 #
-# 产出：dist/quarkopen_<version>_<arch>.ipk
+# 产出：
+#   dist/quarkopen_<version>-<release>_<arch>.ipk
+#   dist/luci-app-quarkopen_<version>-<release>_all.ipk
 
 set -e
 
-PKG=luci-app-quarkopen
+SERVICE_PKG=quarkopen
+LUCI_PKG=luci-app-quarkopen
 APP=quarkopen
 VERSION="${VERSION:-1.0.0}"
 RELEASE="${RELEASE:-1}"
@@ -31,94 +37,112 @@ cd "$HERE"
 
 WORK="$HERE/.ipk-build"
 DIST="$HERE/dist"
-IPK="$DIST/${PKG}_${VERSION}-${RELEASE}_${ARCH_LABEL}.ipk"
+SERVICE_IPK="$DIST/${SERVICE_PKG}_${VERSION}-${RELEASE}_${ARCH_LABEL}.ipk"
+LUCI_IPK="$DIST/${LUCI_PKG}_${VERSION}-${RELEASE}_all.ipk"
 
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 
 # ---------------------------------------------------------------- 前置检查
-[ -f "$HERE/quarkopen" ] || { echo "错误：找不到 ./quarkopen，先执行 make"; exit 1; }
+BIN_SRC="$HERE/quarkopen/src/quarkopen"
+if [ ! -x "$BIN_SRC" ]; then
+	echo "错误：找不到 quarkopen 二进制，先执行 make"
+	exit 1
+fi
 
 # 二进制内嵌版本必须与包版本一致（避免出现包 1.3.0 而程序显示 1.0.0）。
 # 交叉编译由 cross-build.sh 传入 VERSION；本地打包请先 `make VERSION=x.y.z`。
-if [ -x "$HERE/quarkopen" ]; then
-    BIN_VER=$("$HERE/quarkopen" version 2>/dev/null | awk '{print $2}')
-    if [ -n "$BIN_VER" ] && [ "$BIN_VER" != "$VERSION" ]; then
-        echo "错误：二进制版本 $BIN_VER 与包版本 $VERSION 不一致"
-        echo "      请先执行：make VERSION=$VERSION（或使用 cross-build.sh）"
-        exit 1
-    fi
+BIN_VER=$("$BIN_SRC" version 2>/dev/null | awk '{print $2}')
+if [ -n "$BIN_VER" ] && [ "$BIN_VER" != "$VERSION" ]; then
+	echo "错误：二进制版本 $BIN_VER 与包版本 $VERSION 不一致"
+	echo "      请先执行：make VERSION=$VERSION（或使用 cross-build.sh）"
+	exit 1
 fi
-for t in ar tar gzip; do
+
+for t in tar gzip; do
 	command -v $t >/dev/null 2>&1 || { echo "错误：缺少打包工具 $t"; exit 1; }
 done
 
-say "== 打包 $PKG $VERSION-$RELEASE ($ARCH) =="
+for f in \
+	"$HERE/quarkopen/files/quarkopen.init" \
+	"$HERE/quarkopen/files/quarkopen.config" \
+	"$HERE/luci-app-quarkopen/luasrc/controller/quarkopen.lua" \
+	"$HERE/luci-app-quarkopen/luasrc/model/cbi/quarkopen.lua" \
+	"$HERE/luci-app-quarkopen/luasrc/view/quarkopen/status.htm" \
+	"$HERE/luci-app-quarkopen/luasrc/view/quarkopen/log.htm" \
+	"$HERE/luci-app-quarkopen/root/usr/share/rpcd/acl.d/luci-app-quarkopen.json"; do
+	[ -f "$f" ] || { echo "错误：缺少源文件 $f"; exit 1; }
+done
+
+say "== 打包 $SERVICE_PKG $VERSION-$RELEASE ($ARCH) + $LUCI_PKG ($VERSION-$RELEASE, all) =="
 
 rm -rf "$WORK"
-mkdir -p "$WORK/control" "$WORK/data" "$DIST"
+mkdir -p "$WORK/service/control" "$WORK/service/data" \
+	"$WORK/luci/control" "$WORK/luci/data" "$DIST"
 
-# ---------------------------------------------------------------- 文件树
-say "1/4 布置文件树"
+# 把 control 目录打成 ipk（gzip 压缩的 tar，OpenWrt 24.10 起使用这种格式）
+pack_ipk() {
+	work="$1"
+	ipk="$2"
+	# control.tar.gz（必须 root:root，内容在归档根）
+	( cd "$work/control" && tar -czf "$work/control.tar.gz" \
+		--owner=0 --group=0 --numeric-owner \
+		./control ./conffiles ./preinst ./postinst ./prerm ./postrm )
+	# data.tar.gz（文件树相对 /）
+	( cd "$work/data" && tar -czf "$work/data.tar.gz" \
+		--owner=0 --group=0 --numeric-owner . )
+	# debian-binary
+	printf '2.0\n' > "$work/debian-binary"
+	# 组装 .ipk
+	rm -f "$ipk"
+	( cd "$work" && tar -czf "$ipk" \
+		--owner=0 --group=0 --numeric-owner \
+		./debian-binary ./data.tar.gz ./control.tar.gz )
+	# 校验包结构
+	if ! tar -tzf "$ipk" 2>/dev/null | grep -q 'debian-binary'; then
+		echo "错误：包结构不正确（缺少 debian-binary）：$ipk"
+		exit 1
+	fi
+}
 
-D="$WORK/data"
-mkdir -p "$D/usr/bin"
-mkdir -p "$D/etc/init.d"
-mkdir -p "$D/etc/config"
-mkdir -p "$D/etc/quarkopen"
-mkdir -p "$D/usr/lib/lua/luci/controller"
-mkdir -p "$D/usr/lib/lua/luci/model/cbi"
-mkdir -p "$D/usr/lib/lua/luci/view/$APP"
-mkdir -p "$D/usr/share/rpcd/acl.d"
+# ================================================================ quarkopen 包
+say "1/4 布置 $SERVICE_PKG 文件树"
 
-# 二进制
-cp -f quarkopen "$D/usr/bin/$APP"
+D="$WORK/service/data"
+mkdir -p "$D/usr/bin" "$D/etc/init.d" "$D/etc/config" "$D/etc/quarkopen"
+
+cp -f "$BIN_SRC" "$D/usr/bin/$APP"
 chmod 0755 "$D/usr/bin/$APP"
 
-# 服务脚本
-cp -f files/etc/init.d/$APP "$D/etc/init.d/$APP"
+cp -f "$HERE/quarkopen/files/quarkopen.init" "$D/etc/init.d/$APP"
 chmod 0755 "$D/etc/init.d/$APP"
 
 # 默认配置（作为 conffile，升级时保留用户修改）
-cp -f files/etc/config/$APP "$D/etc/config/$APP"
+cp -f "$HERE/quarkopen/files/quarkopen.config" "$D/etc/config/$APP"
 chmod 0600 "$D/etc/config/$APP"
 
 # 状态目录（存刷新后的 token）
 chmod 0700 "$D/etc/quarkopen"
 
-# LuCI
-cp -f files/luci/controller/$APP.lua "$D/usr/lib/lua/luci/controller/$APP.lua"
-cp -f files/luci/model/cbi/$APP.lua   "$D/usr/lib/lua/luci/model/cbi/$APP.lua"
-cp -f files/luci/view/$APP/status.htm "$D/usr/lib/lua/luci/view/$APP/status.htm"
-cp -f files/luci/view/$APP/log.htm    "$D/usr/lib/lua/luci/view/$APP/log.htm"
-cp -f files/luci/acl.d/luci-app-$APP.json "$D/usr/share/rpcd/acl.d/luci-app-$APP.json"
-
-chmod 0644 \
-	"$D/usr/lib/lua/luci/controller/$APP.lua" \
-	"$D/usr/lib/lua/luci/model/cbi/$APP.lua" \
-	"$D/usr/lib/lua/luci/view/$APP/status.htm" \
-	"$D/usr/lib/lua/luci/view/$APP/log.htm" \
-	"$D/usr/share/rpcd/acl.d/luci-app-$APP.json"
-
 # 记录文件清单，供卸载脚本使用
-( cd "$D" && find . -type f | sed 's|^\.||' | sort ) > "$WORK/filelist"
+( cd "$D" && find . -type f | sed 's|^\.||' | sort ) > "$WORK/service/filelist"
 
-# ---------------------------------------------------------------- control
-say "2/4 生成 control 元信息"
+say "2/4 生成 $SERVICE_PKG control/脚本并打包"
 
-INSTALLED_SIZE=$(du -sk "$D" | awk '{print $1}')
+SERVICE_SIZE=$(du -sk "$D" | awk '{print $1}')
+C="$WORK/service/control"
 
-cat > "$WORK/control/control" <<EOF
-Package: $PKG
+cat > "$C/control" <<EOF
+Package: $SERVICE_PKG
 Version: $VERSION-$RELEASE
 Depends: libc, libcurl4, kmod-fuse
 Source: https://github.com/LyricsGod/luci-app-quarkopen
-SourceName: $APP
+SourceName: $SERVICE_PKG
 License: MIT
-Section: utils
+Section: net
 Priority: optional
-Maintainer: quarkopen
+Maintainer: LyricsGod
 Architecture: $ARCH
-Installed-Size: $INSTALLED_SIZE
+Installed-Size: $SERVICE_SIZE
 Description: 夸克网盘直挂本地（自研 FUSE，不依赖 rclone/OpenList）
  通过夸克网盘开放 API 把网盘挂载成本地目录，用自研的 FUSE 实现，
  不依赖 rclone 或 OpenList。
@@ -127,19 +151,15 @@ Description: 夸克网盘直挂本地（自研 FUSE，不依赖 rclone/OpenList�
   - 目录浏览、文件读取，支持 Range 随机读（视频拖动进度条）
   - 新建目录、上传（大文件自动分片）、改名、移动、删除
   - 磁盘缓存：目录缓存落盘、视频块缓存、LRU 淘汰、容量上限
-  - LuCI 管理界面：配置、运行状态、日志查看
   - procd 托管，崩溃自动拉起
 EOF
 
 # conffiles：升级时保留用户的配置和 token
-cat > "$WORK/control/conffiles" <<EOF
+cat > "$C/conffiles" <<EOF
 /etc/config/$APP
 EOF
 
-# ---------------------------------------------------------------- 脚本
-say "3/4 生成安装/卸载脚本"
-
-cat > "$WORK/control/preinst" <<'EOF'
+cat > "$C/preinst" <<'EOF'
 #!/bin/sh
 # 升级/改名迁移前：停止新旧服务并卸载挂载点
 [ -x /etc/init.d/quarkopen ] && /etc/init.d/quarkopen stop >/dev/null 2>&1
@@ -151,7 +171,7 @@ done
 exit 0
 EOF
 
-cat > "$WORK/control/postinst" <<'EOF'
+cat > "$C/postinst" <<'EOF'
 #!/bin/sh
 # 安装后：从旧 quarkmount 迁移配置/状态、清理旧文件、建缓存目录、清 LuCI 缓存、启用服务
 
@@ -247,10 +267,13 @@ rm -rf /tmp/luci-modulecache 2>/dev/null
 # 重新加载 rpcd 让 ACL 生效
 /etc/init.d/rpcd reload >/dev/null 2>&1
 
-# 已配置凭据的话直接启用开机自启
+# 已配置凭据的话直接启用开机自启；升级前已启用的服务重新拉起
 RT=$(uci -q get quarkopen.quarkopen.refresh_token 2>/dev/null)
 if [ -n "$RT" ]; then
 	/etc/init.d/quarkopen enable >/dev/null 2>&1
+fi
+if /etc/init.d/quarkopen enabled 2>/dev/null; then
+	/etc/init.d/quarkopen start >/dev/null 2>&1 || true
 fi
 
 echo ""
@@ -262,17 +285,21 @@ echo ""
 exit 0
 EOF
 
-cat > "$WORK/control/prerm" <<'EOF'
+cat > "$C/prerm" <<'EOF'
 #!/bin/sh
 # 卸载前停止服务、卸载挂载点
-[ -x /etc/init.d/quarkopen ] && /etc/init.d/quarkopen stop >/dev/null 2>&1
-[ -x /etc/init.d/quarkopen ] && /etc/init.d/quarkopen disable >/dev/null 2>&1
-MP=$(uci -q get quarkopen.quarkopen.mountpoint 2>/dev/null)
-[ -n "$MP" ] && umount "$MP" 2>/dev/null
+if [ -z "${IPKG_INSTROOT:-}" ]; then
+	[ -x /etc/init.d/quarkopen ] && /etc/init.d/quarkopen stop >/dev/null 2>&1
+	if [ "${1:-}" != upgrade ]; then
+		[ -x /etc/init.d/quarkopen ] && /etc/init.d/quarkopen disable >/dev/null 2>&1
+	fi
+	MP=$(uci -q get quarkopen.quarkopen.mountpoint 2>/dev/null)
+	[ -n "$MP" ] && umount "$MP" 2>/dev/null
+fi
 exit 0
 EOF
 
-cat > "$WORK/control/postrm" <<'EOF'
+cat > "$C/postrm" <<'EOF'
 #!/bin/sh
 # 卸载后清 LuCI 缓存
 rm -f /tmp/luci-indexcache* 2>/dev/null
@@ -283,60 +310,115 @@ echo "如需彻底清理：rm -f /etc/config/quarkopen && rm -rf /etc/quarkopen"
 exit 0
 EOF
 
-chmod 0755 "$WORK"/control/preinst "$WORK"/control/postinst \
-           "$WORK"/control/prerm "$WORK"/control/postrm
+chmod 0755 "$C/preinst" "$C/postinst" "$C/prerm" "$C/postrm"
 
-# ---------------------------------------------------------------- 打包
-say "4/4 打包"
+pack_ipk "$WORK/service" "$SERVICE_IPK"
 
-# control.tar.gz（必须 root:root，内容在归档根）
-( cd "$WORK/control" && tar -czf "$WORK/control.tar.gz" \
-	--owner=0 --group=0 --numeric-owner ./control ./conffiles \
-	./preinst ./postinst ./prerm ./postrm )
+# ================================================================ luci-app-quarkopen 包
+say "3/4 布置 $LUCI_PKG 文件树"
 
-# data.tar.gz（文件树相对 /）
-( cd "$WORK/data" && tar -czf "$WORK/data.tar.gz" \
-	--owner=0 --group=0 --numeric-owner . )
+D="$WORK/luci/data"
+mkdir -p "$D/usr/lib/lua/luci/controller" \
+	"$D/usr/lib/lua/luci/model/cbi" \
+	"$D/usr/lib/lua/luci/view/$APP" \
+	"$D/usr/share/rpcd/acl.d"
 
-# debian-binary
-printf '2.0\n' > "$WORK/debian-binary"
+cp -f "$HERE/luci-app-quarkopen/luasrc/controller/$APP.lua" \
+	"$D/usr/lib/lua/luci/controller/$APP.lua"
+cp -f "$HERE/luci-app-quarkopen/luasrc/model/cbi/$APP.lua" \
+	"$D/usr/lib/lua/luci/model/cbi/$APP.lua"
+cp -f "$HERE/luci-app-quarkopen/luasrc/view/$APP/status.htm" \
+	"$D/usr/lib/lua/luci/view/$APP/status.htm"
+cp -f "$HERE/luci-app-quarkopen/luasrc/view/$APP/log.htm" \
+	"$D/usr/lib/lua/luci/view/$APP/log.htm"
+cp -f "$HERE/luci-app-quarkopen/root/usr/share/rpcd/acl.d/$LUCI_PKG.json" \
+	"$D/usr/share/rpcd/acl.d/$LUCI_PKG.json"
 
-# 组装 .ipk
-#
-# 注意：新版 opkg（2024 版，openwrt 24.10）的 .ipk 是 **gzip 压缩的 tar**，
-# 不是传统的 ar 归档。用 ar 打出来的包会报 "Malformed package file"。
-# 结构（tar 内）：
-#   ./debian-binary      内容 "2.0\n"
-#   ./data.tar.gz        文件树
-#   ./control.tar.gz     元信息与脚本
-rm -f "$IPK"
-( cd "$WORK" && tar -czf "$IPK" \
-	--owner=0 --group=0 --numeric-owner \
-	./debian-binary ./data.tar.gz ./control.tar.gz )
+chmod 0644 \
+	"$D/usr/lib/lua/luci/controller/$APP.lua" \
+	"$D/usr/lib/lua/luci/model/cbi/$APP.lua" \
+	"$D/usr/lib/lua/luci/view/$APP/status.htm" \
+	"$D/usr/lib/lua/luci/view/$APP/log.htm" \
+	"$D/usr/share/rpcd/acl.d/$LUCI_PKG.json"
 
-# ---------------------------------------------------------------- 校验
-say "校验包结构"
+( cd "$D" && find . -type f | sed 's|^\.||' | sort ) > "$WORK/luci/filelist"
 
-if ! tar -tzf "$IPK" 2>/dev/null | grep -q 'debian-binary'; then
-	echo "错误：包结构不正确（缺少 debian-binary）"
-	exit 1
+say "4/4 生成 $LUCI_PKG control/脚本并打包"
+
+LUCI_SIZE=$(du -sk "$D" | awk '{print $1}')
+C="$WORK/luci/control"
+
+cat > "$C/control" <<EOF
+Package: $LUCI_PKG
+Version: $VERSION-$RELEASE
+Depends: libc, $SERVICE_PKG, luci-compat
+Source: https://github.com/LyricsGod/luci-app-quarkopen
+SourceName: $LUCI_PKG
+License: MIT
+Section: luci
+Priority: optional
+Maintainer: LyricsGod
+Architecture: all
+Installed-Size: $LUCI_SIZE
+Description: LuCI support for Quark Drive Mount
+ 夸克网盘直挂的配置、运行状态与日志页面。
+EOF
+
+: > "$C/conffiles"
+
+cat > "$C/preinst" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+
+cat > "$C/postinst" <<'EOF'
+#!/bin/sh
+if [ -z "${IPKG_INSTROOT:-}" ]; then
+	rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null
+	rm -rf /tmp/luci-modulecache 2>/dev/null
+	/etc/init.d/rpcd reload >/dev/null 2>&1
 fi
+exit 0
+EOF
 
-SIZE=$(du -h "$IPK" | awk '{print $1}')
-echo ""
-echo "  文件: $IPK"
-echo "  大小: $SIZE"
-echo "  架构: $ARCH"
-echo "  内容:"
-tar -tzf "$IPK" | sed 's/^/    /'
-echo ""
-echo "  文件树（$(wc -l < "$WORK/filelist") 个文件）:"
-sed 's/^/    /' "$WORK/filelist"
+cat > "$C/prerm" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
 
-rm -rf "$WORK"
+cat > "$C/postrm" <<'EOF'
+#!/bin/sh
+rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null
+rm -rf /tmp/luci-modulecache 2>/dev/null
+exit 0
+EOF
 
+chmod 0755 "$C/preinst" "$C/postinst" "$C/prerm" "$C/postrm"
+
+pack_ipk "$WORK/luci" "$LUCI_IPK"
+
+# ---------------------------------------------------------------- 汇总
 say "完成"
 echo ""
-echo "安装:  opkg install $IPK"
-echo "卸载:  opkg remove $PKG"
-echo "升级:  opkg install --force-reinstall $IPK"
+for ipk in "$SERVICE_IPK" "$LUCI_IPK"; do
+	SIZE=$(du -h "$ipk" | awk '{print $1}')
+	echo "  文件: $ipk"
+	echo "  大小: $SIZE"
+	echo "  内容:"
+	tar -tzf "$ipk" | sed 's/^/    /'
+	echo ""
+done
+echo "  $SERVICE_PKG 文件树（$(wc -l < "$WORK/service/filelist") 个文件）:"
+sed 's/^/    /' "$WORK/service/filelist"
+echo ""
+echo "  $LUCI_PKG 文件树（$(wc -l < "$WORK/luci/filelist") 个文件）:"
+sed 's/^/    /' "$WORK/luci/filelist"
+echo ""
+echo "安装:  opkg install $SERVICE_IPK $LUCI_IPK"
+echo "卸载:  opkg remove $LUCI_PKG $SERVICE_PKG"
+echo "升级:  opkg install --force-reinstall $SERVICE_IPK $LUCI_IPK"
+echo ""
+echo "从旧版单包（1.4.5 及之前）升级：先 opkg remove $LUCI_PKG（配置保留），"
+echo "再安装上面两个新包，避免 quarkopen 与旧包的二进制/init 文件冲突。"
+
+rm -rf "$WORK"

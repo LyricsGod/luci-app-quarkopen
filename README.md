@@ -1,6 +1,6 @@
 # luci-app-quarkopen
 
-夸克网盘直挂本地 —— 一个自研的 OpenWrt / iStoreOS 挂载程序，LuCI 管理界面包名为 `luci-app-quarkopen`，底层可执行程序名为 `quarkopen`。整套代码用 C 语言独立实现，
+夸克网盘直挂本地 —— 一个自研的 OpenWrt / iStoreOS 挂载程序。按 OpenWrt 规范拆成两个包：架构相关的 `quarkopen`（二进制、init 脚本、UCI 配置）和架构无关的 `luci-app-quarkopen`（LuCI 页面与 ACL，`PKGARCH:=all`）。整套代码用 C 语言独立实现，
 单个可执行文件，直接读写 `/dev/fuse`，不链接任何第三方网盘挂载框架。
 
 ```
@@ -175,29 +175,43 @@ make CC=aarch64-openwrt-linux-musl-gcc
 
 ### 方式一：opkg 安装包（推荐）
 
-从本仓库 Releases 下载对应架构的 `.ipk`，或自己打包：
+从本仓库 Releases 下载对应架构的两个 `.ipk`，或自己打包：
 
 ```sh
-./build-ipk.sh                       # 产出 dist/luci-app-quarkopen_<版本>_<架构>.ipk
-opkg install dist/luci-app-quarkopen_1.4.5-1_x86_64.ipk
+./build-ipk.sh
+# 产出：
+#   dist/quarkopen_<版本>-<release>_<架构>.ipk
+#   dist/luci-app-quarkopen_<版本>-<release>_all.ipk
+opkg install dist/quarkopen_1.4.5-1_x86_64.ipk \
+            dist/luci-app-quarkopen_1.4.5-1_all.ipk
 ```
 
-打包脚本会读取本机架构。交叉编译环境可指定：
+`quarkopen` 是架构相关的二进制/服务包，`luci-app-quarkopen` 是架构无关的 LuCI 包
+（依赖 `quarkopen` 与 `luci-compat`）。打包脚本会读取本机架构；交叉编译环境可指定：
 
 ```sh
 ARCH=aarch64_cortex-a53 ./build-ipk.sh
 ```
 
-卸载时**配置和缓存都会保留**，不会误删凭据和已缓存的视频：
+从旧版单包（1.4.5 及之前）升级时，先卸载旧包再安装两个新包（`/etc/config/quarkopen`
+作为 conffile 会保留）：
 
 ```sh
 opkg remove luci-app-quarkopen
+opkg install dist/quarkopen_<版本>-<release>_<架构>.ipk \
+            dist/luci-app-quarkopen_<版本>-<release>_all.ipk
+```
+
+卸载时**配置和缓存都会保留**，不会误删凭据和已缓存的视频：
+
+```sh
+opkg remove luci-app-quarkopen quarkopen
 ```
 
 ### 方式二：直接跑脚本
 
 ```sh
-make                 # 产出 ./quarkopen
+make                 # 产出 quarkopen/src/quarkopen
 ./install.sh         # 装到 /usr/bin + LuCI + init.d
 ```
 
@@ -379,25 +393,31 @@ proof_codeN = base64( file[index .. index+8] )
 ## 目录结构
 
 ```
-src/
-  hash.c/h        SHA256 / SHA1 / MD5 / Base64，自己实现，不链 libcrypto
-  json.c/h        精简 JSON 解析 + 构造器，不链第三方 JSON 库
-  util.c/h        日志、字符串、路径、UCI 配置读取、单调时钟
-  http.c/h        dlopen(libcurl) 的 HTTP 客户端，含流式 PUT / Range GET
-  quark.c/h       夸克 Open API 客户端：签名、目录、下载直链、分片上传、内存目录缓存
-  cache.c/h       磁盘缓存：目录缓存持久化、文件块缓存、LRU 淘汰、容量控制、清理
-  fuse_kernel.h   FUSE 内核协议结构定义（不依赖 linux-headers）
-  fs.c/h          FUSE 文件系统：节点表、句柄、线程池、预读、各 opcode 处理
-  main.c          命令行入口：run/daemon/stop/status/check/ls/get/cache*/refresh*
-files/
-  etc/config/quarkopen            默认配置
-  etc/init.d/quarkopen            procd 服务脚本
-  luci/controller/quarkopen.lua   菜单与动作
-  luci/model/cbi/quarkopen.lua    配置页
-  luci/view/quarkopen/status.htm  状态页
-  luci/view/quarkopen/log.htm     日志页
-  luci/acl.d/luci-app-quarkopen.json  LuCI 权限
-build-ipk.sh     打包成 opkg 安装包
+quarkopen/
+  Makefile        OpenWrt 包配方（架构相关：二进制 + init/config）
+  src/
+    hash.c/h        SHA256 / SHA1 / MD5 / Base64，自己实现，不链 libcrypto
+    json.c/h        精简 JSON 解析 + 构造器，不链第三方 JSON 库
+    util.c/h        日志、字符串、路径、UCI 配置读取、单调时钟
+    http.c/h        dlopen(libcurl) 的 HTTP 客户端，含流式 PUT / Range GET
+    quark.c/h       夸克 Open API 客户端：签名、目录、下载直链、分片上传、内存目录缓存
+    cache.c/h       磁盘缓存：目录缓存持久化、文件块缓存、LRU 淘汰、容量控制、清理
+    fuse_kernel.h   FUSE 内核协议结构定义（不依赖 linux-headers）
+    fs.c/h          FUSE 文件系统：节点表、句柄、线程池、预读、各 opcode 处理
+    main.c          命令行入口：run/daemon/stop/status/check/ls/get/cache*/refresh*
+  files/
+    quarkopen.config              默认配置
+    quarkopen.init                procd 服务脚本
+luci-app-quarkopen/
+  Makefile        OpenWrt LuCI 包配方（PKGARCH:=all）
+  luasrc/
+    controller/quarkopen.lua     菜单与动作
+    model/cbi/quarkopen.lua      配置页
+    view/quarkopen/status.htm    状态页
+    view/quarkopen/log.htm       日志页
+  root/usr/share/rpcd/acl.d/luci-app-quarkopen.json  LuCI 权限
+Makefile         顶层便捷构建入口（实际编译在 quarkopen/src/）
+build-ipk.sh     打包成两个 opkg 安装包
 install.sh       直接安装到系统
 .github/workflows/build.yml   多架构自动编译
 tests/
@@ -406,10 +426,13 @@ tests/
   run_tests.sh        测试入口
 ```
 
+`quarkopen/` 与 `luci-app-quarkopen/` 都是标准 OpenWrt 包目录，仓库根目录可以直接作为
+OpenWrt feed 使用；`build-ipk.sh` 则用于不依赖 OpenWrt SDK 的独立打包。
+
 ## 自动编译
 
 GitHub Actions 在 push / tag / 手动触发时为以下 OpenWrt 常见架构交叉编译，
-并把 `.ipk` 作为构建产物上传（打 tag 时同时发布到 Releases）：
+并把两个 `.ipk` 作为构建产物上传（打 tag 时同时发布到 Releases）：
 
 | 架构 | 文件名标识 | .ipk 内 Architecture（opkg 架构名） | OpenWrt target |
 |---|---|---|---|
@@ -423,14 +446,17 @@ GitHub Actions 在 push / tag / 手动触发时为以下 OpenWrt 常见架构交
 产出的二进制与 OpenWrt ABI 完全一致；SDK 按架构缓存在 `.toolchains`，
 缓存 key 带上 SDK 版本（`OW_VER`），升级 SDK 后不会命中旧工具链缓存。
 
-**安装包名为 `luci-app-quarkopen`，二进制为 `/usr/bin/quarkopen`。**
+每个架构产出两个包：架构相关的 `quarkopen_<版本>-<release>_<架构>.ipk` 与
+架构无关的 `luci-app-quarkopen_<版本>-<release>_all.ipk`。二进制为 `/usr/bin/quarkopen`。
 
-**`.ipk` 可直接用 opkg 安装**：`Architecture` 字段写的是 opkg 识别的架构名
+**`.ipk` 可直接用 opkg 安装**：`quarkopen` 的 `Architecture` 字段写的是 opkg 识别的架构名
 （如 `aarch64`、`arm`、`mips`、`mipsel`），与设备 `opkg print-architecture`
-输出精确匹配，不会出现 "incompatible architecture"。安装示例：
+输出精确匹配，不会出现 "incompatible architecture"；`luci-app-quarkopen` 的
+`Architecture` 为 `all`。安装示例：
 
 ```sh
-opkg install luci-app-quarkopen_1.4.5-1_aarch64_cortex-a53.ipk
+opkg install quarkopen_1.4.5-1_aarch64_cortex-a53.ipk \
+            luci-app-quarkopen_1.4.5-1_all.ipk
 ```
 
 同一架构名可能覆盖多个子型号（如所有 aarch64 设备共用一个包），
@@ -455,8 +481,8 @@ OPEN / READ / WRITE / CREATE / MKDIR / RENAME / UNLINK / RMDIR / STATFS / FORGET
 ## 卸载
 
 ```sh
-opkg remove luci-app-quarkopen   # opkg 安装的
-./install.sh uninstall        # 脚本安装的
+opkg remove luci-app-quarkopen quarkopen   # opkg 安装的
+./install.sh uninstall                     # 脚本安装的
 ```
 
 两种方式都只删程序与 LuCI 文件，保留 `/etc/config/quarkopen` 和缓存目录。
@@ -470,16 +496,22 @@ opkg remove luci-app-quarkopen   # opkg 安装的
 `build-ipk.sh` 生成的 `.ipk` 是 **gzip 压缩的 tar**，不是传统的 ar 归档：
 
 ```
-luci-app-quarkopen_1.4.5-1_x86_64.ipk  (gzip)
+quarkopen_1.4.5-1_x86_64.ipk          (gzip)   # 架构相关
 ├── ./debian-binary            内容 "2.0\n"
 ├── ./data.tar.gz              文件树
 └── ./control.tar.gz           元信息 + preinst/postinst/prerm/postrm
+
+luci-app-quarkopen_1.4.5-1_all.ipk    (gzip)   # 架构无关
+└── 同样的三段结构
 ```
 
 这点很关键：OpenWrt 24.10 起 opkg 改用这个格式，用 GNU `ar` 打出来的包会报
 `Malformed package file`（而且 GNU ar 还会给短文件名加 `/` 后缀，opkg 也不认）。
 
-包内依赖声明：`libc, libcurl4, kmod-fuse`。
+包内依赖声明：
+
+- `quarkopen`：`libc, libcurl4, kmod-fuse`，`Architecture: <目标架构>`
+- `luci-app-quarkopen`：`libc, quarkopen, luci-compat`，`Architecture: all`
 
 ## 致谢与引用说明
 
@@ -497,7 +529,7 @@ luci-app-quarkopen_1.4.5-1_x86_64.ipk  (gzip)
   - 请求签名规则：`x-pan-token = SHA256(METHOD & PATH & tm & SignKey)`、`req_id=uuid4`
   - 上传 `proof` 校验算法（`generateProof`）
   - 分片上传流程与秒传判定
-- 对应源码注释：`src/quark.c`、`src/quark.h` 中标注了「与 OpenList … 一致」。
+- 对应源码注释：`quarkopen/src/quark.c`、`quarkopen/src/quark.h` 中标注了「与 OpenList … 一致」。
 - 说明：只参考了公开的 API 协议行为，代码为 C 语言独立实现，
   未使用 OpenList 的任何代码、二进制或运行时依赖。
 
@@ -506,14 +538,14 @@ luci-app-quarkopen_1.4.5-1_x86_64.ipk  (gzip)
 - 参考仓库：[rclone/rclone](https://github.com/rclone/rclone)。
 - 借鉴内容：**设计思路**，不是代码：
   - 顺序预读：借鉴 VFS `--vfs-read-ahead` / downloader 的「顺序读后台预取、
-    随机读跳过」策略（`src/fs.c` 的 `prefetch_*`、`README` 顺序预读章节）
-  - LRU 淘汰：借鉴「按访问时间淘汰最久未访问项」的思路（`src/cache.c`）
+    随机读跳过」策略（`quarkopen/src/fs.c` 的 `prefetch_*`、`README` 顺序预读章节）
+  - LRU 淘汰：借鉴「按访问时间淘汰最久未访问项」的思路（`quarkopen/src/cache.c`）
   - 块加载锁：借鉴其对并发下载同一区间的串行化思路
 - 说明：项目不链接、不调用、不打包 rclone；相关注释仅用于说明设计来源。
 
 ### 3. 中立技术规范的引用
 
-- `src/fuse_kernel.h` 中的 FUSE 协议结构定义，依据 Linux 内核公开的 FUSE ABI
+- `quarkopen/src/fuse_kernel.h` 中的 FUSE 协议结构定义，依据 Linux 内核公开的 FUSE ABI
   （`linux/fuse.h`），自行摘取所需结构，避免依赖 linux-headers 开发包。
 - `https://api.oplist.org/quarkyun/renewapi` 是社区公开的 token 中转服务，
   仅作为默认可选项；可关闭 `use_online_api` 自行维护 token。

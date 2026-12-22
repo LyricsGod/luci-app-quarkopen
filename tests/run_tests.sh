@@ -15,7 +15,7 @@ ROOT=$(cd "$HERE/.." && pwd)
 cd "$ROOT"
 
 MODE="${1:-all}"
-BIN="./quarkopen"
+BIN="./quarkopen/src/quarkopen"
 FAIL=0
 
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
@@ -28,7 +28,7 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "unit" ]; then
 	say "1/2 单元测试（离线）"
 
 	# 哈希与 JSON 是纯函数，最容易回归
-	if cc -O2 -o /tmp/qm_unit_test tests/unit_test.c src/hash.c src/json.c src/util.c 2>/dev/null; then
+	if cc -O2 -o /tmp/qm_unit_test tests/unit_test.c quarkopen/src/hash.c quarkopen/src/json.c quarkopen/src/util.c 2>/dev/null; then
 		if /tmp/qm_unit_test; then ok "hash / json / util 单元测试"; else bad "单元测试"; fi
 		rm -f /tmp/qm_unit_test
 	else

@@ -1,6 +1,6 @@
-# 编译产物（只忽略根目录的二进制，不忽略同名配置/视图目录）
+# 编译产物（只忽略源码目录里的二进制，不忽略包目录）
 *.o
-/quarkopen
+/quarkopen/src/quarkopen
 dist/
 .ipk-build/
 .toolchains/

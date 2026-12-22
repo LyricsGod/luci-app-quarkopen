@@ -15,6 +15,9 @@ ARCH="$1"
 [ -n "$ARCH" ] || { echo "用法: cross-build.sh <ARCH>"; echo "支持: x86_64 aarch64_cortex-a53 arm_cortex-a7 mipsel_24kc mips_24kc"; exit 1; }
 
 OW_VER="${OW_VER:-24.10.3}"
+VERSION="${VERSION:-1.0.0}"
+RELEASE="${RELEASE:-1}"
+export VERSION RELEASE
 
 # ARCH -> (target 路径, SDK 文件名前缀, opkg 架构名)
 # OPKGARCH 必须写进 .ipk 的 Architecture 字段，且精确匹配设备上
@@ -76,12 +79,13 @@ cd "$ROOT"
 
 echo "3/3 编译 + 打包 ..."
 make clean
-make CC="$CC" STRIP="${STRIP:-$TC_BIN/strip}" VERSION="${VERSION:-1.0.0}"
+make CC="$CC" STRIP="${STRIP:-$TC_BIN/strip}" VERSION="$VERSION"
 
 echo "=== 产物检查 ==="
-ls -lh quarkopen
+ls -lh quarkopen/src/quarkopen
 # ARCH=opkg 架构名（control 字段），ARCH_LABEL=文件名标识（带子类型）
 ARCH="$OPKGARCH" ARCH_LABEL="$ARCH" ./build-ipk.sh
 
 echo ""
-echo "完成: $(ls -1 "$ROOT"/dist/quarkopen_*.ipk | tail -1)"
+echo "完成:"
+ls -1 "$ROOT"/dist/quarkopen_*.ipk "$ROOT"/dist/luci-app-quarkopen_*.ipk | sed 's/^/  /'
