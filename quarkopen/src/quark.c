@@ -843,6 +843,62 @@ int quark_user_info(qquark *q, char *err, size_t errcap)
     return 0;
 }
 
+/* 容量字段容忍 number / 字符串两种形态（实测是 number，文档里也出现过字符串） */
+static int64_t json_bytes(const jval *v)
+{
+    if (!v)
+        return 0;
+    if (v->t == JNUM)
+        return (int64_t)v->u.n;
+    if (v->t == JSTR && v->u.s)
+        return (int64_t)strtoll(v->u.s, NULL, 10);
+    return 0;
+}
+
+/* 网盘容量：GET /open/v1/user/get_vip_info
+ * 返回 data.used / data.capacity（字节），供 statfs 展示真实容量。 */
+int quark_capacity(qquark *q, qcapacity *out, char *err, size_t errcap)
+{
+    char *body = NULL;
+    jval *jv;
+    char jerr[128];
+    const jval *data;
+
+    if (!q || !out) {
+        snprintf(err, errcap, "容量查询参数为空");
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+
+    if (quark_request(q, "GET", "/open/v1/user/get_vip_info", NULL, &body, err, errcap) != 0)
+        return -1;
+
+    jv = json_parse(body ? body : "", body ? strlen(body) : 0, jerr, sizeof(jerr));
+    free(body);
+    if (!jv) {
+        snprintf(err, errcap, "get_vip_info 解析失败: %s", jerr);
+        return -1;
+    }
+
+    data = json_get(jv, "data");
+    out->used = json_bytes(json_get(data, "used"));
+    out->capacity = json_bytes(json_get(data, "capacity"));
+    out->expires_in = json_bytes(json_get(data, "expires_in"));
+    snprintf(out->vip_type, sizeof(out->vip_type), "%s",
+             json_str(json_get(data, "vip_type")));
+    json_free(jv);
+
+    if (out->capacity <= 0) {
+        snprintf(err, errcap, "get_vip_info 未返回容量");
+        return -1;
+    }
+    if (out->used < 0)
+        out->used = 0;
+    if (out->used > out->capacity)
+        out->used = out->capacity;
+    return 0;
+}
+
 /* ------------------------------------------------------------ 目录列表 */
 static int parse_file_list(const char *body, qfile_list *list, int *last_page,
                            char *next_cursor, size_t cursor_cap, char *err, size_t errcap)

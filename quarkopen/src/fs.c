@@ -26,7 +26,6 @@
 #include <strings.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <sys/uio.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -1667,27 +1666,166 @@ static void op_batch_forget(const struct fuse_in_header *ih, const char *in, siz
     (void)ih;
 }
 
+/* ------------------------------------------------------------ 网盘容量
+ *
+ * statfs 必须回答「这块挂载点上有多少空间」。以前这里调 statvfs("/")，
+ * 返回的是本地根分区（overlay，1.9G）的容量——于是 df 和 LuCI
+ * 「状态 → 存储」把夸克网盘显示成 1.9G / 682M，与云盘实际容量无关。
+ *
+ * 现在改为向夸克查询真实容量：/open/v1/user/get_vip_info 返回 used/capacity
+ * （字节）。结果缓存 60 秒，失败后 30 秒内不重试，避免 df / LuCI 轮询
+ * 每次都打 API；失败时若有上次成功值就先用旧值，从未成功则回一个明确的
+ * 占位大容量（1 PiB），绝不回落本地分区数字。 */
+#define QM_CAP_TTL_MS       60000
+#define QM_CAP_RETRY_MS     30000
+#define QM_CAP_BSIZE        4096u
+#define QM_CAP_PLACEHOLDER  (1024ULL * 1024 * 1024 * 1024 * 1024) /* 1 PiB */
+#define QM_CAP_FILE         "/var/run/quarkopen.capacity.json"
+
+static pthread_mutex_t g_cap_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_cap_ok;            /* 是否成功取到过容量 */
+static int64_t g_cap_used;      /* 字节 */
+static int64_t g_cap_total;     /* 字节 */
+static int64_t g_cap_expires;   /* 会员到期（毫秒时间戳） */
+static char g_cap_vip[32];      /* vip_type，如 NORMAL / SVIP / SVIP+ */
+static int64_t g_cap_ok_mono;   /* 最近一次成功时刻（mono_ms） */
+static int64_t g_cap_fail_mono; /* 最近一次失败时刻（mono_ms） */
+static volatile int g_cap_stop; /* 后台刷新线程退出标志 */
+
+/* 把容量/会员信息写到状态文件，供 LuCI 状态页显示（只读本地小文件，
+ * 页面轮询不用再打 API）。放 /var/run（tmpfs）里，重启即清。 */
+static void cap_write_file(void)
+{
+    char vip[64], tmp[160];
+    size_t i, o = 0;
+    FILE *fp;
+    int64_t used, total, expires;
+
+    pthread_mutex_lock(&g_cap_lock);
+    if (!g_cap_ok) {
+        pthread_mutex_unlock(&g_cap_lock);
+        return;
+    }
+    /* vip_type 应为枚举字符串（NORMAL/SVIP/SVIP_PLUS 之类）。只保留安全
+     * 可见字符再写入 JSON，避免任何异常文本破坏文件格式。 */
+    for (i = 0; i < sizeof(g_cap_vip) && g_cap_vip[i] && o + 1 < sizeof(vip); i++) {
+        unsigned char ch = (unsigned char)g_cap_vip[i];
+        if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= 'a' && ch <= 'z') || ch == '_' || ch == '+' || ch == '-')
+            vip[o++] = (char)ch;
+    }
+    vip[o] = '\0';
+    used = g_cap_used;
+    total = g_cap_total;
+    expires = g_cap_expires;
+    pthread_mutex_unlock(&g_cap_lock);
+
+    snprintf(tmp, sizeof(tmp), "%s.tmp", QM_CAP_FILE);
+    fp = fopen(tmp, "w");
+    if (!fp)
+        return;
+    if (fprintf(fp,
+                "{\"vip_type\":\"%s\",\"expires_in\":%lld,\"used\":%lld,\"capacity\":%lld}\n",
+                vip, (long long)expires, (long long)used, (long long)total) < 0 ||
+        fclose(fp) != 0) {
+        unlink(tmp);
+        return;
+    }
+    if (rename(tmp, QM_CAP_FILE) != 0)
+        unlink(tmp);
+}
+
+/* 成功返回 0 并写 used/total；失败返回 -1，由调用方占位兜底 */
+static int fs_capacity(int64_t *used, int64_t *total)
+{
+    int64_t now = mono_ms();
+    qcapacity c;
+    char err[256];
+    int cooling = 0, served = 0;
+
+    pthread_mutex_lock(&g_cap_lock);
+    if (g_cap_ok && now - g_cap_ok_mono < QM_CAP_TTL_MS) {
+        served = 1;
+    } else if (g_cap_fail_mono && now - g_cap_fail_mono < QM_CAP_RETRY_MS) {
+        cooling = 1;
+        served = g_cap_ok;      /* 冷却期内：有旧值先顶一下 */
+    }
+    if (served) {
+        *used = g_cap_used;
+        *total = g_cap_total;
+    }
+    pthread_mutex_unlock(&g_cap_lock);
+    if (served)
+        return 0;
+    if (cooling)
+        return -1;
+
+    /* 锁外查 API：网络可能要几百 ms，不能卡住其它 statfs 线程 */
+    if (!g_fs.q || quark_capacity(g_fs.q, &c, err, sizeof(err)) != 0) {
+        LOGW("容量查询失败: %s", g_fs.q ? err : "夸克句柄为空");
+        pthread_mutex_lock(&g_cap_lock);
+        g_cap_fail_mono = mono_ms();
+        pthread_mutex_unlock(&g_cap_lock);
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_cap_lock);
+    g_cap_used = c.used;
+    g_cap_total = c.capacity;
+    g_cap_expires = c.expires_in;
+    snprintf(g_cap_vip, sizeof(g_cap_vip), "%s", c.vip_type);
+    g_cap_ok_mono = mono_ms();
+    g_cap_fail_mono = 0;
+    g_cap_ok = 1;
+    pthread_mutex_unlock(&g_cap_lock);
+    cap_write_file();
+    *used = c.used;
+    *total = c.capacity;
+    return 0;
+}
+
+/* 后台刷新线程：不依赖 df / LuCI 轮询就能把 vip_type、容量写进
+ * QM_CAP_FILE，否则状态页只有等某人 statfs 过挂载点才有数据。
+ * 每 20 秒唤醒一次，fs_capacity 的 60 秒 TTL 决定真正打 API 的频率。 */
+static void *capacity_refresh_thread(void *arg)
+{
+    int i;
+
+    (void)arg;
+    for (i = 0; i < 20 && !g_cap_stop; i++)
+        sleep_ms(100);
+    while (!g_cap_stop) {
+        int64_t used = 0, total = 0;
+        (void)fs_capacity(&used, &total);
+        for (i = 0; i < 20 && !g_cap_stop; i++)
+            sleep_ms(1000);
+    }
+    return NULL;
+}
+
 static void op_statfs(const struct fuse_in_header *ih)
 {
     struct fuse_statfs_out so;
-    struct statvfs sv;
+    int64_t used = 0, total = 0;
 
     memset(&so, 0, sizeof(so));
-    if (statvfs("/", &sv) == 0) {
-        so.st.blocks = sv.f_blocks;
-        so.st.bfree = sv.f_bfree;
-        so.st.bavail = sv.f_bavail;
-        so.st.files = sv.f_files;
-        so.st.ffree = sv.f_ffree;
-        so.st.bsize = (uint32_t)sv.f_bsize;
-        so.st.frsize = (uint32_t)sv.f_frsize;
+    if (fs_capacity(&used, &total) == 0 && total > 0) {
+        uint64_t blocks = (uint64_t)total / QM_CAP_BSIZE;
+        uint64_t used_blocks = used > 0 ? (uint64_t)used / QM_CAP_BSIZE : 0;
+
+        if (used_blocks > blocks)
+            used_blocks = blocks;
+        so.st.blocks = blocks;
+        so.st.bfree = blocks - used_blocks;
+        so.st.bavail = blocks - used_blocks;
     } else {
-        so.st.blocks = 1024ULL * 1024 * 1024;
-        so.st.bfree = so.st.blocks / 2;
-        so.st.bavail = so.st.bfree;
-        so.st.bsize = 4096;
-        so.st.frsize = 4096;
+        /* 容量未知：给 1 PiB 占位，绝不回落成本地分区容量 */
+        so.st.blocks = QM_CAP_PLACEHOLDER / QM_CAP_BSIZE;
+        so.st.bfree = so.st.blocks;
+        so.st.bavail = so.st.blocks;
     }
+    so.st.bsize = QM_CAP_BSIZE;
+    so.st.frsize = QM_CAP_BSIZE;
     so.st.namelen = 255;
     reply_ok(ih->unique, &so, sizeof(so));
 }
@@ -2420,6 +2558,20 @@ main_loop:
         LOGI("顺序预读已关闭（prefetch_blocks=%d）", g_fs.cfg->prefetch_blocks);
     }
 
+    /* 容量/会员信息后台刷新：让 LuCI 状态页随时能读到 vip_type 和容量。
+     * 线程 detach，靠 g_cap_stop 收尾（进程退出时也自然结束）。 */
+    {
+        pthread_t cap_tid;
+        pthread_attr_t attr;
+
+        g_cap_stop = 0;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&cap_tid, &attr, capacity_refresh_thread, NULL) != 0)
+            LOGW("容量刷新线程启动失败，仅靠 statfs 触发查询");
+        pthread_attr_destroy(&attr);
+    }
+
     buf = (char *)malloc(bufsize);
     if (!buf) {
         LOGE("oom");
@@ -2514,6 +2666,8 @@ main_loop:
         }
     }
 
+    g_cap_stop = 1;
+    unlink(QM_CAP_FILE);
     prefetch_stop();
     pool_stop();
     free(buf);

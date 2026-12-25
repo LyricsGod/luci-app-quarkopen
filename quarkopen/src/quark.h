@@ -44,6 +44,14 @@ typedef struct {
     char *cookie;
 } qlink;
 
+/* 网盘容量（/open/v1/user/get_vip_info） */
+typedef struct {
+    int64_t used;        /* 已用字节 */
+    int64_t capacity;    /* 总容量字节 */
+    int64_t expires_in;  /* 会员到期时间（毫秒时间戳） */
+    char vip_type[32];   /* NORMAL / SVIP 等 */
+} qcapacity;
+
 /* ------------------------------------------------------- 生命周期 */
 qquark *quark_new(void);
 void quark_free(qquark *q);
@@ -51,6 +59,8 @@ void quark_free(qquark *q);
 int quark_init(qquark *q, char *err, size_t errcap);
 /* 校验登录并拿 user_id */
 int quark_user_info(qquark *q, char *err, size_t errcap);
+/* 查询网盘真实容量；成功返回 0 并写 out，失败写 err */
+int quark_capacity(qquark *q, qcapacity *out, char *err, size_t errcap);
 /* 用 refresh_token 换 access_token（在线 API） */
 int quark_refresh_token(qquark *q, char *err, size_t errcap);
 
