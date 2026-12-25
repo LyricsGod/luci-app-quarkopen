@@ -183,8 +183,8 @@ make CC=aarch64-openwrt-linux-musl-gcc
 # 产出：
 #   dist/quarkopen_<版本>-<release>_<架构>.ipk
 #   dist/luci-app-quarkopen_<版本>-<release>_all.ipk
-opkg install dist/quarkopen_1.4.6-1_x86_64.ipk \
-            dist/luci-app-quarkopen_1.4.6-1_all.ipk
+opkg install dist/quarkopen_1.4.7-1_x86_64.ipk \
+            dist/luci-app-quarkopen_1.4.7-1_all.ipk
 ```
 
 `quarkopen` 是架构相关的二进制/服务包，`luci-app-quarkopen` 是架构无关的 LuCI 包
@@ -456,8 +456,8 @@ GitHub Actions 在 push / tag / 手动触发时为以下 OpenWrt 常见架构交
 `Architecture` 为 `all`。安装示例：
 
 ```sh
-opkg install quarkopen_1.4.6-1_aarch64_cortex-a53.ipk \
-            luci-app-quarkopen_1.4.6-1_all.ipk
+opkg install quarkopen_1.4.7-1_aarch64_cortex-a53.ipk \
+            luci-app-quarkopen_1.4.7-1_all.ipk
 ```
 
 同一架构名可能覆盖多个子型号（如所有 aarch64 设备共用一个包），
@@ -497,12 +497,12 @@ opkg remove luci-app-quarkopen quarkopen   # opkg 安装的
 `build-ipk.sh` 生成的 `.ipk` 是 **gzip 压缩的 tar**，不是传统的 ar 归档：
 
 ```
-quarkopen_1.4.6-1_x86_64.ipk          (gzip)   # 架构相关
+quarkopen_1.4.7-1_x86_64.ipk          (gzip)   # 架构相关
 ├── ./debian-binary            内容 "2.0\n"
 ├── ./data.tar.gz              文件树
 └── ./control.tar.gz           元信息 + preinst/postinst/prerm/postrm
 
-luci-app-quarkopen_1.4.6-1_all.ipk    (gzip)   # 架构无关
+luci-app-quarkopen_1.4.7-1_all.ipk    (gzip)   # 架构无关
 └── 同样的三段结构
 ```
 
